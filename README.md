@@ -1,27 +1,36 @@
 # Meeting Summarizer
 
-Upload a meeting recording, get back a transcript, a summary, the decisions
-that were made, and a list of action items with owners and deadlines.
+An AI meeting summarizer: upload a recording and get back a transcript, a
+concise summary, the decisions that were actually made, and a list of
+action items with owners and deadlines — built on FastAPI, SQLite, and
+Groq (Whisper for transcription, `gpt-oss-120b` for summarization), with
+no Docker, Redis, Celery, or frontend framework.
+
+**Live app:** <http://18.234.90.43:8000> 
 
 See [DECISIONS.md](DECISIONS.md) for the engineering log — the problems hit,
 why each architectural and provider choice was made, and the trade-offs
 accepted along the way.
 
-## Status
+## Demo
 
-🚧 In progress.
+https://github.com/user-attachments/assets/93130e4a-8071-453c-be8a-086fe1c8285c
 
-- [x] Phase 1 — repository skeleton, dependencies, CI
-- [x] Phase 2 — FastAPI app + SQLite persistence
-- [x] Phase 3 — audio upload API + validation
-- [x] Phase 4 — background processing
-- [x] Phase 5 — ASR integration (Groq Whisper)
-- [x] Phase 6 — LLM summarization (Groq gpt-oss-120b, strict JSON schema)
-- [x] Phase 7 — result/status APIs
-- [x] Phase 8 — frontend
-- [x] Phase 9 — file-hash dedupe *(landed inside Phases 2 &amp; 4, not a separate step)*
-- [x] Phase 10 — validation, retries, error handling *(built incrementally alongside Phases 3, 5, 6 rather than as one pass — see [Error handling & edge cases](#error-handling--edge-cases))*
-- [ ] Phase 11+ — docs, demo video, cleanup
+## Features
+
+- Upload a `.mp3`, `.wav`, or `.m4a` recording and get back a transcript,
+  a summary, key decisions, action items (with owner and deadline), and
+  open questions
+- Processing runs asynchronously — the upload returns immediately and the
+  frontend polls for status, so a long recording never blocks the request
+- Identical audio is automatically deduplicated by content hash and never
+  reprocessed
+- Every provider failure mode (rate limits, corrupted files, silent audio,
+  malformed responses) is handled explicitly and verified live, not just
+  assumed — see [Error handling & edge cases](#error-handling--edge-cases)
+- Measured, not assumed, accuracy: ~1.8% average transcription WER and
+  near-perfect summarization recall on a golden test set — see
+  [Accuracy evaluation](#accuracy-evaluation)
 
 ## Stack
 
@@ -114,23 +123,50 @@ requirements.txt            # runtime deps only, hand-curated (not a raw `pip fr
 requirements-dev.txt        # + pytest, for local development and CI
 ```
 
-## Setup
+## Running the project
+
+Requires Python 3.11+ (the code uses `StrEnum`) and a free Groq API key
+(<https://console.groq.com>, no credit card).
 
 ```bash
+# 1. Set up the environment
 python -m venv .venv
 .venv\Scripts\Activate.ps1        # Windows PowerShell
 pip install -r requirements-dev.txt
 
+# 2. Configure
 cp .env.example .env
-# then add GROQ_API_KEY=gsk_... to .env — free tier at https://console.groq.com
+# then open .env and set GROQ_API_KEY=gsk_...
 
+# 3. Run — this one command serves both the API and the frontend
 uvicorn backend.app.main:app --reload
 ```
+
+That's the whole project: `main.py` serves the frontend as static files
+*and* the API from the same process on the same port, so there's no
+separate frontend server or build step to run.
 
 Open <http://127.0.0.1:8000> for the app itself, or
 <http://127.0.0.1:8000/health> for a liveness check
 (`{"status": "ok", "database": "ok"}`). Interactive API docs at
 <http://127.0.0.1:8000/docs>.
+
+One gotcha worth knowing: `.env` is only read once, when the process
+starts. If you change it while the server is running, `--reload` will not
+pick it up — stop the process (Ctrl+C) and start it again.
+
+**Running the tests:**
+
+```bash
+pytest -v
+```
+
+**Running the accuracy eval** (separate from the app itself — see
+[Accuracy evaluation](#accuracy-evaluation)):
+
+```bash
+python -m eval.run_accuracy_eval
+```
 
 ## API
 
@@ -302,11 +338,8 @@ test. Everything ends in a clean `FAILED` status with a readable
 
 ## Tests
 
-```bash
-pytest -v
-```
-
-Runs automatically on every push via GitHub Actions
+`pytest -v` (see [Running the project](#running-the-project)) runs
+automatically on every push via GitHub Actions
 (`.github/workflows/tests.yml`).
 
 ## Why no queue or cache
