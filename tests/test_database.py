@@ -2,7 +2,8 @@ from backend.app.database.connection import get_connection
 from backend.app.database.init_db import init_db
 from backend.app.database.meetings_repo import (
     create_meeting,
-    find_completed_by_hash,
+    fail_stuck_processing,
+    find_leader_by_hash,
     get_meeting,
     save_summary,
     save_transcript,
@@ -70,16 +71,36 @@ def test_save_transcript_and_summary(tmp_path):
     assert result.action_items[0]["task"] == "Follow up"
 
 
-def test_find_completed_by_hash_only_matches_completed(tmp_path):
+def test_find_leader_by_hash_returns_earliest_non_failed_meeting(tmp_path):
     db_path = _fresh_db(tmp_path)
-    meeting = create_meeting("call.mp3", "duphash", "audio/call.mp3", db_path=db_path)
+    first = create_meeting("call.mp3", "duphash", "audio/call.mp3", db_path=db_path)
+    second = create_meeting("call-copy.mp3", "duphash", "audio/call-copy.mp3", db_path=db_path)
 
-    assert find_completed_by_hash("duphash", db_path=db_path) is None
+    # Still just UPLOADED, not completed — the earliest one is still the leader.
+    leader = find_leader_by_hash("duphash", db_path=db_path)
+    assert leader.id == first.id
 
-    update_status(meeting.id, MeetingStatus.COMPLETED, db_path=db_path)
-    match = find_completed_by_hash("duphash", db_path=db_path)
-    assert match is not None
-    assert match.id == meeting.id
+    update_status(first.id, MeetingStatus.COMPLETED, db_path=db_path)
+    leader = find_leader_by_hash("duphash", db_path=db_path)
+    assert leader.id == first.id
+    assert second.id  # second was never consulted, just documenting it exists
+
+
+def test_find_leader_by_hash_skips_failed_meetings(tmp_path):
+    db_path = _fresh_db(tmp_path)
+    first = create_meeting("call.mp3", "duphash", "audio/call.mp3", db_path=db_path)
+    second = create_meeting("call-copy.mp3", "duphash", "audio/call-copy.mp3", db_path=db_path)
+
+    update_status(first.id, MeetingStatus.FAILED, error_message="boom", db_path=db_path)
+
+    leader = find_leader_by_hash("duphash", db_path=db_path)
+    assert leader.id == second.id
+
+
+def test_find_leader_by_hash_returns_none_for_unknown_hash(tmp_path):
+    db_path = _fresh_db(tmp_path)
+
+    assert find_leader_by_hash("no-such-hash", db_path=db_path) is None
 
 
 def test_save_summary_persists_title_and_open_questions(tmp_path):
@@ -110,6 +131,31 @@ def test_save_summary_defaults_title_and_open_questions_when_omitted(tmp_path):
     result = get_meeting(meeting.id, db_path=db_path)
     assert result.title is None
     assert result.open_questions == []
+
+
+def test_fail_stuck_processing_only_touches_processing_rows(tmp_path):
+    db_path = _fresh_db(tmp_path)
+    stuck = create_meeting("call.mp3", "hash1", "audio/call.mp3", db_path=db_path)
+    update_status(stuck.id, MeetingStatus.PROCESSING, db_path=db_path)
+    done = create_meeting("other.mp3", "hash2", "audio/other.mp3", db_path=db_path)
+    update_status(done.id, MeetingStatus.COMPLETED, db_path=db_path)
+    queued = create_meeting("third.mp3", "hash3", "audio/third.mp3", db_path=db_path)
+    update_status(queued.id, MeetingStatus.QUEUED, db_path=db_path)
+
+    affected = fail_stuck_processing(db_path=db_path)
+
+    assert affected == 1
+    recovered = get_meeting(stuck.id, db_path=db_path)
+    assert recovered.status == MeetingStatus.FAILED
+    assert "restart" in recovered.error_message
+    assert get_meeting(done.id, db_path=db_path).status == MeetingStatus.COMPLETED
+    assert get_meeting(queued.id, db_path=db_path).status == MeetingStatus.QUEUED
+
+
+def test_fail_stuck_processing_returns_zero_when_nothing_stuck(tmp_path):
+    db_path = _fresh_db(tmp_path)
+
+    assert fail_stuck_processing(db_path=db_path) == 0
 
 
 def test_init_db_migrates_columns_onto_existing_table_without_losing_data(tmp_path):

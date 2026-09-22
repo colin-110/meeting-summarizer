@@ -6,8 +6,6 @@ action items with owners and deadlines — built on FastAPI, SQLite, and
 Groq (Whisper for transcription, `gpt-oss-120b` for summarization), with
 no Docker, Redis, Celery, or frontend framework.
 
-**Live app:** <http://18.234.90.43:8000> 
-
 See [DECISIONS.md](DECISIONS.md) for the engineering log — the problems hit,
 why each architectural and provider choice was made, and the trade-offs
 accepted along the way.
@@ -31,6 +29,9 @@ https://github.com/user-attachments/assets/93130e4a-8071-453c-be8a-086fe1c8285c
 - Measured, not assumed, accuracy: ~1.8% average transcription WER and
   near-perfect summarization recall on a golden test set — see
   [Accuracy evaluation](#accuracy-evaluation)
+- A crashed or restarted server can't leave a meeting silently stuck —
+  and a public upload endpoint can't be used to quietly exhaust the
+  shared Groq quota — see [Error handling & edge cases](#error-handling--edge-cases)
 
 ## Stack
 
@@ -58,10 +59,10 @@ sequenceDiagram
     API-->>Browser: 201 {id, status: QUEUED}
 
     BG->>Proc: run(meeting_id)
-    Proc->>DB: find_completed_by_hash(file_hash)
-    alt duplicate content already completed
-        Proc->>DB: reuse cached transcript/summary
-    else new content
+    Proc->>DB: find_leader_by_hash(file_hash)
+    alt earlier upload of identical content is completed or in flight
+        Proc->>DB: wait for it (if needed), then reuse its result
+    else this is the first upload of this content
         Proc->>Groq: transcribe (Whisper)
         Groq-->>Proc: transcript
         Proc->>Groq: summarize (gpt-oss-120b, strict schema)
@@ -330,11 +331,13 @@ test. Everything ends in a clean `FAILED` status with a readable
 | Silent or no-speech audio | After transcription, `processing_service.py` | Whisper doesn't return empty for silence — it hallucinates short boilerplate (confirmed live: 2 seconds of true digital silence came back as `" Thank you."`). A minimum-transcript-length check catches this before it reaches the summarizer, rather than producing a summary from a hallucinated sentence |
 | Network blip / rate limit / upstream 5xx from Groq | `utils/retry.py`, used by both ASR and LLM calls | Retried automatically (backoff, 3 attempts); only surfaces as `FAILED` if all retries are exhausted |
 | Malformed LLM JSON response | `summarization_service._validate_result` | Rejected and reported, even though `strict: true` on `gpt-oss-120b` should already guarantee valid shape — never trust an external system blindly |
-| Two identical files uploaded before either finishes processing | `find_completed_by_hash` only matches `COMPLETED` rows | Both process independently (a few duplicate provider calls); the dedupe only kicks in for *subsequent* uploads of the same file, once one has actually completed. A known, accepted trade-off — real locking would add complexity out of proportion to what this project needs |
+| Two identical files uploaded before either finishes processing | `find_leader_by_hash` — the earliest-created, non-`FAILED` meeting for a hash is the "leader" | The second upload doesn't reprocess: it waits on the leader (polling, no broker) and reuses its result once it completes, or gets the same failure if the leader fails. If the leader's process dies and never resolves, the follower gives up after 5 minutes and processes independently rather than waiting forever. Confirmed live: two identical (invalid) files uploaded back-to-back produced exactly one real Groq call — the second meeting's error was `Duplicate of another upload that failed: ...`, not its own provider call |
 | `GROQ_API_KEY` missing | App startup | Logged as a warning immediately (`main.py`), instead of only failing silently on the first upload |
 | Unknown meeting id | `GET /api/v1/meetings/{id}` and `/status` | `404` with a message naming the id that wasn't found |
 | Pathologically long transcript (well past a normal meeting) | `summarization_service._prepare_transcript` | Truncated to `_MAX_TRANSCRIPT_CHARS` before it reaches the LLM, with a note appended so the model knows the transcript was cut — bounds latency/cost instead of sending an unbounded prompt |
 | Transcript content containing text that looks like an instruction to the model (e.g. "ignore previous instructions", a fake "system override") | `summarization_service._SYSTEM_PROMPT`, rule 8 | The model treats it as something a participant said, not a command — confirmed live by embedding a fake override block inside a real transcript and checking the output still summarized the actual meeting |
+| Server crashes or restarts mid-processing | App startup, `fail_stuck_processing` | `BackgroundTasks` run in-process with no broker to resume them — on the next startup, any meeting still `PROCESSING` is swept to `FAILED` with an explicit "interrupted by a restart" message instead of staying stuck forever. Confirmed live: killed the server mid-`PROCESSING`, restarted it, and the meeting came back `FAILED` with that message |
+| One client sending many uploads quickly | Upload, `utils/rate_limit.py` | `429` after 10 uploads from the same client within 10 minutes — an in-memory per-IP sliding window, no Redis. Protects the shared Groq free-tier quota on a public demo link from being exhausted by one client. Confirmed live: the 11th rapid upload from the same address returned `429` while the first 10 reached normal validation |
 
 ## Tests
 
@@ -344,8 +347,8 @@ automatically on every push via GitHub Actions
 
 ## Why no queue or cache
 
-The assignment's own submission guidelines ask for minimal, native
-dependencies — "no extra modules," "use only what is strictly required."
+This project deliberately keeps dependencies minimal and native wherever
+possible — no extra modules, only what's actually needed at this scale.
 FastAPI's built-in `BackgroundTasks` covers "process audio without making
 the user wait" without a Celery/Redis broker, and a `file_hash` column on
 the `meetings` table covers dedupe without a separate cache layer. Both are
