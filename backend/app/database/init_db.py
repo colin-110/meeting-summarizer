@@ -27,12 +27,65 @@ CREATE TABLE IF NOT EXISTS meetings (
 CREATE INDEX IF NOT EXISTS idx_meetings_file_hash ON meetings(file_hash);
 """
 
+# Full-text indexes, kept in sync by meetings_repo. owner_id is an *indexed*
+# column so a search is `owner_id:<hash> AND <terms>` — the index narrows to
+# one user's rows instead of matching everyone's and filtering afterwards.
+FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
+    meeting_id UNINDEXED, owner_id, title, summary, transcript,
+    tokenize = 'porter unicode61'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+    meeting_id UNINDEXED, owner_id, seg_index UNINDEXED, start UNINDEXED, text,
+    tokenize = 'porter unicode61'
+);
+"""
+
+# Plain tables: shared rate-limit/budget events, and live-recording pieces.
+SUPPORT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS rate_events (
+    key TEXT NOT NULL,
+    ts REAL NOT NULL,
+    amount REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_events_key_ts ON rate_events(key, ts);
+CREATE TABLE IF NOT EXISTS recording_chunks (
+    meeting_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    offset_seconds REAL NOT NULL,
+    audio_path TEXT,
+    file_hash TEXT,
+    status TEXT NOT NULL,
+    segments TEXT,
+    PRIMARY KEY (meeting_id, seq)
+);
+"""
+
+# Indexes on columns that only exist after the migration below.
+POST_MIGRATION_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_meetings_owner_created ON meetings(owner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_meetings_status_created ON meetings(status, created_at);
+"""
+
+# meetings_fts was first created with owner_id UNINDEXED; rebuild it once.
+_LEGACY_FTS_MARKER = "owner_id UNINDEXED, title"
+
 # Added after the table already existed in deployed/local databases —
 # CREATE TABLE IF NOT EXISTS won't retrofit new columns onto an existing
 # table, so missing ones are migrated in by hand here.
 _NEW_COLUMNS = {
     "title": "TEXT",
     "open_questions": "TEXT",
+    "owner_id": "TEXT NOT NULL DEFAULT ''",
+    "stage": "TEXT",
+    "segments": "TEXT",
+    "attempts": "INTEGER NOT NULL DEFAULT 0",
+    "audio_seconds": "REAL",
+    "lease_until": "REAL",
+    "not_before": "REAL",
+    "chapters": "TEXT",
+    "notes_cache": "TEXT",
+    "source": "TEXT NOT NULL DEFAULT 'upload'",
 }
 
 
@@ -44,6 +97,18 @@ def init_db(db_path: Optional[Path] = None) -> None:
         for column, column_type in _NEW_COLUMNS.items():
             if column not in existing_columns:
                 conn.execute(f"ALTER TABLE meetings ADD COLUMN {column} {column_type}")
+        conn.executescript(POST_MIGRATION_INDEXES)
+        legacy = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'meetings_fts'").fetchone()
+        rebuild = legacy is not None and _LEGACY_FTS_MARKER in legacy["sql"]
+        if rebuild:
+            conn.execute("DROP TABLE meetings_fts")
+        conn.executescript(FTS_SCHEMA)
+        conn.executescript(SUPPORT_SCHEMA)
+        if rebuild:
+            conn.execute(
+                "INSERT INTO meetings_fts (meeting_id, owner_id, title, summary, transcript) "
+                "SELECT id, owner_id, title, summary, transcript FROM meetings WHERE summary IS NOT NULL"
+            )
         conn.commit()
     finally:
         conn.close()

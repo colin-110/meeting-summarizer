@@ -11,6 +11,7 @@ class MeetingStatus(StrEnum):
     PROCESSING = "PROCESSING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+    RECORDING = "RECORDING"
 
 
 @dataclass
@@ -31,3 +32,11 @@ class Meeting:
     updated_at: str = ""
     processing_started_at: Optional[str] = None
     processing_completed_at: Optional[str] = None
+    owner_id: str = ""
+    stage: Optional[str] = None
+    segments: list = field(default_factory=list)
+    attempts: int = 0
+    audio_seconds: Optional[float] = None
+    chapters: list = field(default_factory=list)
+    notes_cache: dict = field(default_factory=dict)
+    source: str = "upload"
