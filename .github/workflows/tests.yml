@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+# Real MongoDB (Atlas Local: same Atlas Search as the cloud) and Redis for
+# the jobs that need them. The image has its own health check, so steps
+# start once it's ready.
+env:
+  MONGODB_URI: mongodb://localhost:27017/?directConnection=true
+  REDIS_URL: redis://localhost:6379/0
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -21,6 +28,14 @@ jobs:
 
   unit:
     runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongodb/mongodb-atlas-local:8.2
+        ports: ["27017:27017"]
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,6 +48,14 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongodb/mongodb-atlas-local:8.2
+        ports: ["27017:27017"]
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

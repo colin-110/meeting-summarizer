@@ -13,7 +13,6 @@ OWNER = hashlib.sha256(TOKEN.encode()).hexdigest()
 
 
 def _app(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "test.db")
     monkeypatch.setattr(config, "AUDIO_DIR", tmp_path / "audio")
 
     from backend.app.main import app

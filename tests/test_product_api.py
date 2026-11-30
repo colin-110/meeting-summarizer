@@ -16,6 +16,7 @@ from backend.app.database.meetings_repo import (
 )
 from backend.app.models.meeting import MeetingStatus
 from backend.app.services import audio_service, processing_service, qa_service
+from tests.conftest import wait_indexed
 
 
 def _token(n):
@@ -32,12 +33,8 @@ def _h(token):
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "t.db")
     monkeypatch.setattr(config, "AUDIO_DIR", tmp_path / "audio")
-    from backend.app.database.init_db import init_db
     from backend.app.main import app
-
-    init_db()
 
     return app
 
@@ -55,6 +52,7 @@ def _completed(owner_token, title="Budget Sync"):
         open_questions=["What is the budget?"],
     )
     update_status(m.id, MeetingStatus.COMPLETED)
+    wait_indexed(m.id)
     return m.id
 
 
@@ -211,6 +209,7 @@ def _seed(owner_token, title, segments, summary="s"):
     save_segments(m.id, segments, segments[-1]["end"])
     save_summary(m.id, summary, ["Ship in October"], [], title=title)
     update_status(m.id, MeetingStatus.COMPLETED)
+    wait_indexed(m.id)
     return get_meeting(m.id)
 
 
@@ -354,6 +353,7 @@ def test_end_to_end_upload_to_completed_with_real_ffmpeg(app, tmp_path, monkeypa
         assert [s["start"] for s in body["segments"]] == [0.0, 5.0, 10.0]
         assert body["audio_seconds"] == 12.0  # the real recording length, not the last segment's end
         assert body["usage"]["audio_seconds"] == 12.0
+        wait_indexed(mid)
         assert client.get("/api/v1/meetings?q=tone", headers=_h(_token("e"))).json()[0]["id"] == mid
 
     assert not list((tmp_path / "audio").glob("[!.]*"))  # audio deleted after processing

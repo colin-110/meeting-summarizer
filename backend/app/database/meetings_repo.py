@@ -1,117 +1,106 @@
-"""CRUD against the `meetings` table.
+"""Meetings in MongoDB; the job queue and caches in Redis.
 
-Every function takes an optional db_path override so tests can point
-at an isolated temp database instead of the real data/app.db.
+One document per meeting (transcript, notes, checkpoints, usage). Transcript
+lines are also copied into `segments`, one document per line, so Atlas Search
+can rank individual lines for Q&A. Status changes drive the Redis queue:
+setting QUEUED enqueues a job, COMPLETED/FAILED finishes it, so the queue
+can't drift from the record.
 """
 
 import json
 import re
-import sqlite3
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from backend.app.core import config
-from backend.app.database.connection import get_connection
+from backend.app.database import job_queue, mongo
+from backend.app.database.redis_store import key, r
 from backend.app.models.meeting import Meeting, MeetingStatus
 from backend.app.utils.usage import merge_usage
+
+_WAITING = [MeetingStatus.UPLOADED, MeetingStatus.QUEUED, MeetingStatus.PROCESSING]
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _row_to_meeting(row: sqlite3.Row) -> Meeting:
-    return Meeting(
-        id=row["id"],
-        filename=row["filename"],
-        file_hash=row["file_hash"],
-        audio_path=row["audio_path"],
-        status=row["status"],
-        transcript=row["transcript"],
-        title=row["title"],
-        summary=row["summary"],
-        key_decisions=json.loads(row["key_decisions"]) if row["key_decisions"] else [],
-        action_items=json.loads(row["action_items"]) if row["action_items"] else [],
-        open_questions=json.loads(row["open_questions"]) if row["open_questions"] else [],
-        error_message=row["error_message"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-        processing_started_at=row["processing_started_at"],
-        processing_completed_at=row["processing_completed_at"],
-        owner_id=row["owner_id"],
-        stage=row["stage"],
-        segments=json.loads(row["segments"]) if row["segments"] else [],
-        attempts=row["attempts"],
-        audio_seconds=row["audio_seconds"],
-        chapters=json.loads(row["chapters"]) if row["chapters"] else [],
-        notes_cache=json.loads(row["notes_cache"]) if row["notes_cache"] else {},
-        source=row["source"],
-        usage=json.loads(row["usage"]) if row["usage"] else {},
-    )
+def _epoch(iso: str) -> float:
+    return datetime.fromisoformat(iso).timestamp()
+
+
+def _to_meeting(doc: dict) -> Meeting:
+    fields = {k: v for k, v in doc.items() if k in Meeting.__dataclass_fields__}
+    return Meeting(id=doc["_id"], **fields)
 
 
 def create_meeting(
     filename: str,
     file_hash: str,
     audio_path: str,
-    db_path: Path | None = None,
     *,
     owner_id: str = "",
     source: str = "upload",
     status: str = MeetingStatus.UPLOADED,
 ) -> Meeting:
-    meeting_id = uuid.uuid4().hex
     now = _now()
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            """
-            INSERT INTO meetings (id, filename, file_hash, audio_path, status, created_at, updated_at, owner_id, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (meeting_id, filename, file_hash, audio_path, status, now, now, owner_id, source),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return get_meeting(meeting_id, db_path)
+    doc = {
+        "_id": uuid.uuid4().hex,
+        "filename": filename,
+        "file_hash": file_hash,
+        "audio_path": audio_path,
+        "status": status,
+        "owner_id": owner_id,
+        "source": source,
+        "created_at": now,
+        "updated_at": now,
+        "attempts": 0,
+    }
+    mongo.meetings().insert_one(doc)
+    if status == MeetingStatus.QUEUED:
+        _enqueue(doc)
+    return _to_meeting(doc)
 
 
-def get_meeting(meeting_id: str, db_path: Path | None = None) -> Meeting | None:
-    conn = get_connection(db_path)
-    try:
-        row = conn.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
-    finally:
-        conn.close()
-    return _row_to_meeting(row) if row else None
+def get_meeting(meeting_id: str) -> Meeting | None:
+    doc = mongo.meetings().find_one({"_id": meeting_id})
+    return _to_meeting(doc) if doc else None
 
 
-_LIST_COLUMNS = "id, filename, title, status, stage, created_at, updated_at"
-
-# Highlight from the transcript, else summary, else title — never owner_id,
-# which matches every row of a scoped search.
-_SNIPPET_SQL = (
-    "CASE "
-    + " ".join(
-        f"WHEN instr(snippet(meetings_fts, {col}, '[[', ']]', '…', 12), '[[') > 0 "
-        f"THEN snippet(meetings_fts, {col}, '[[', ']]', '…', 12)"
-        for col in (4, 3, 2)
-    )
-    + " ELSE NULL END"
-)
+_LIST_FIELDS = {"filename": 1, "title": 1, "status": 1, "stage": 1, "created_at": 1, "updated_at": 1}
+_SEARCH_PATHS = ["title", "summary", "transcript"]
+_SNIPPET_ORDER = ["transcript", "summary", "title"]
 
 
-def _fts_query(text: str) -> str | None:
-    """Turn free user text into a safe FTS5 query: every word quoted (so
-    operators/punctuation can't break the syntax) with prefix matching."""
-    words = re.findall(r"\w+", text)
-    return " ".join(f'"{w}"*' for w in words[:10]) or None
+def _listing(doc: dict, snippet: str | None = None) -> dict:
+    out = {"id": doc["_id"], **{k: doc.get(k) for k in _LIST_FIELDS}}
+    out["snippet"] = snippet
+    return out
 
 
-def _scoped(match: str, owner_id: str | None) -> str:
-    return f'owner_id:"{owner_id}" AND ({match})' if owner_id is not None else match
+def _text_query(text: str, paths: list[str]) -> dict | None:
+    """Match the words (stemmed, BM25-ranked) or, while typing, a word prefix."""
+    words = [w.lower() for w in re.findall(r"\w+", text)][:10]
+    if not words:
+        return None
+    should = [{"text": {"query": " ".join(words), "path": paths}}]
+    should += [{"wildcard": {"query": f"{w}*", "path": paths, "allowAnalyzedField": True}} for w in words]
+    return {"compound": {"should": should, "minimumShouldMatch": 1}}
+
+
+def _snippet(highlights: list[dict]) -> str | None:
+    """`…[[match]] in context…` from the best highlighted field."""
+    # Best-scoring highlight per field (later entries win, so sort ascending).
+    by_path = {h["path"]: h for h in sorted(highlights or [], key=lambda h: h.get("score", 0))}
+    for path in _SNIPPET_ORDER:
+        h = by_path.get(path)
+        if h and any(t["type"] == "hit" for t in h["texts"]):
+            text = "".join(f"[[{t['value']}]]" if t["type"] == "hit" else t["value"] for t in h["texts"])
+            return f"…{text.strip()}…"
+    return None
 
 
 def list_meetings(
@@ -120,37 +109,32 @@ def list_meetings(
     limit: int = 50,
     offset: int = 0,
     query: str | None = None,
-    db_path: Path | None = None,
 ) -> list[dict]:
     """Lean listing: never loads transcripts. owner_id=None lists everything
     (internal/test use); the API always passes the caller's owner."""
-    conn = get_connection(db_path)
-    try:
-        if query:
-            match = _fts_query(query)
-            if match is None:
-                return []
-            sql = (
-                "SELECT m.id, m.filename, m.title, m.status, m.stage, m.created_at, m.updated_at, "
-                f"{_SNIPPET_SQL} AS snippet "
-                "FROM meetings_fts JOIN meetings m ON m.id = meetings_fts.meeting_id "
-                "WHERE meetings_fts MATCH ? ORDER BY rank LIMIT ? OFFSET ?"
-            )
-            params: list = [_scoped(match, owner_id)]
-        else:
-            sql = f"SELECT {_LIST_COLUMNS}, NULL AS snippet FROM meetings "
-            params = []
-            if owner_id is not None:
-                sql += "WHERE owner_id = ? "
-                params.append(owner_id)
-            sql += "ORDER BY created_at DESC LIMIT ? OFFSET ?"
-        params += [limit, offset]
-        return [dict(row) for row in conn.execute(sql, params).fetchall()]
-    finally:
-        conn.close()
+    col = mongo.meetings()
+    if not query:
+        flt = {} if owner_id is None else {"owner_id": owner_id}
+        docs = col.find(flt, _LIST_FIELDS).sort([("created_at", -1), ("_id", -1)]).skip(offset).limit(limit)
+        return [_listing(d) for d in docs]
+    match = _text_query(query, _SEARCH_PATHS)
+    if match is None:
+        return []
+    search: dict = {"index": "meetings_text", "highlight": {"path": _SNIPPET_ORDER}}
+    if owner_id is None:
+        search.update(match)
+    else:
+        search["compound"] = {"must": [match], "filter": [{"equals": {"path": "owner_id", "value": owner_id}}]}
+    pipeline = [
+        {"$search": search},
+        {"$skip": offset},
+        {"$limit": limit},
+        {"$project": {**_LIST_FIELDS, "hl": {"$meta": "searchHighlights"}}},
+    ]
+    return [_listing(d, _snippet(d.get("hl"))) for d in col.aggregate(pipeline)]
 
 
-def find_leader_by_hash(file_hash: str, db_path: Path | None = None) -> Meeting | None:
+def find_leader_by_hash(file_hash: str) -> Meeting | None:
     """The canonical meeting for this content: the earliest-created,
     non-FAILED meeting sharing this file_hash.
 
@@ -160,54 +144,52 @@ def find_leader_by_hash(file_hash: str, db_path: Path | None = None) -> Meeting 
     (see processing_service.run). If this *is* the earliest meeting for
     the hash, the caller is the leader and does the real work.
     """
-    conn = get_connection(db_path)
-    try:
-        row = conn.execute(
-            "SELECT * FROM meetings WHERE file_hash = ? AND status != ? ORDER BY created_at ASC, id ASC LIMIT 1",
-            (file_hash, MeetingStatus.FAILED),
-        ).fetchone()
-    finally:
-        conn.close()
-    return _row_to_meeting(row) if row else None
+    doc = mongo.meetings().find_one(
+        {"file_hash": file_hash, "status": {"$ne": MeetingStatus.FAILED}},
+        sort=[("created_at", 1), ("_id", 1)],
+    )
+    return _to_meeting(doc) if doc else None
 
 
-def update_status(
-    meeting_id: str,
-    status: str,
-    *,
-    error_message: str | None = None,
-    db_path: Path | None = None,
-) -> None:
-    conn = get_connection(db_path)
-    try:
-        fields = ["status = ?", "updated_at = ?"]
-        values: list = [status, _now()]
-        if status == MeetingStatus.PROCESSING:
-            fields.append("processing_started_at = ?")
-            values.append(_now())
-        if status in (MeetingStatus.COMPLETED, MeetingStatus.FAILED):
-            fields.append("processing_completed_at = ?")
-            values.append(_now())
-        if error_message is not None:
-            fields.append("error_message = ?")
-            values.append(error_message)
-        values.append(meeting_id)
-        conn.execute(f"UPDATE meetings SET {', '.join(fields)} WHERE id = ?", values)
-        conn.commit()
-    finally:
-        conn.close()
+def _enqueue(doc: dict) -> None:
+    job_queue.enqueue(
+        doc["_id"],
+        owner=doc.get("owner_id", ""),
+        recording=doc.get("source") == "recording",
+        created=_epoch(doc["created_at"]),
+        attempts=doc.get("attempts", 0),
+    )
 
 
-def save_transcript(meeting_id: str, transcript: str, db_path: Path | None = None) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "UPDATE meetings SET transcript = ?, updated_at = ? WHERE id = ?",
-            (transcript, _now(), meeting_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def update_status(meeting_id: str, status: str, *, error_message: str | None = None) -> None:
+    now = _now()
+    fields: dict = {"status": status, "updated_at": now}
+    if status == MeetingStatus.PROCESSING:
+        fields["processing_started_at"] = now
+    if status in (MeetingStatus.COMPLETED, MeetingStatus.FAILED):
+        fields["processing_completed_at"] = now
+    if error_message is not None:
+        fields["error_message"] = error_message
+    doc = mongo.meetings().find_one_and_update(
+        {"_id": meeting_id},
+        {"$set": fields},
+        projection={"owner_id": 1, "source": 1, "created_at": 1, "attempts": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    if doc is None:
+        return
+    if status == MeetingStatus.QUEUED:
+        _enqueue(doc)
+    elif status in (MeetingStatus.COMPLETED, MeetingStatus.FAILED):
+        job_queue.finish(meeting_id)
+
+
+def _set(meeting_id: str, fields: dict) -> None:
+    mongo.meetings().update_one({"_id": meeting_id}, {"$set": {**fields, "updated_at": _now()}})
+
+
+def save_transcript(meeting_id: str, transcript: str) -> None:
+    _set(meeting_id, {"transcript": transcript})
 
 
 def save_summary(
@@ -217,434 +199,366 @@ def save_summary(
     action_items: list,
     title: str | None = None,
     open_questions: list | None = None,
-    db_path: Path | None = None,
 ) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            """
-            UPDATE meetings
-            SET title = ?, summary = ?, key_decisions = ?, action_items = ?, open_questions = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                title,
-                summary,
-                json.dumps(key_decisions),
-                json.dumps(action_items),
-                json.dumps(open_questions or []),
-                _now(),
-                meeting_id,
-            ),
-        )
-        _index_for_search(conn, meeting_id)
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _index_for_search(conn: sqlite3.Connection, meeting_id: str) -> None:
-    conn.execute("DELETE FROM meetings_fts WHERE meeting_id = ?", (meeting_id,))
-    conn.execute("DELETE FROM segments_fts WHERE meeting_id = ?", (meeting_id,))
-    conn.execute(
-        "INSERT INTO meetings_fts (meeting_id, owner_id, title, summary, transcript) "
-        "SELECT id, owner_id, title, summary, transcript FROM meetings WHERE id = ?",
-        (meeting_id,),
+    _set(
+        meeting_id,
+        {
+            "title": title,
+            "summary": summary,
+            "key_decisions": key_decisions,
+            "action_items": action_items,
+            "open_questions": open_questions or [],
+        },
     )
-    row = conn.execute("SELECT owner_id, segments FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
-    if row and row["segments"]:
-        conn.executemany(
-            "INSERT INTO segments_fts (meeting_id, owner_id, seg_index, start, text) VALUES (?, ?, ?, ?, ?)",
+    _index_segments(meeting_id)
+
+
+def _index_segments(meeting_id: str) -> None:
+    """Copy transcript lines into `segments` (one document each) for search."""
+    doc = mongo.meetings().find_one({"_id": meeting_id}, {"owner_id": 1, "title": 1, "filename": 1, "segments": 1})
+    col = mongo.segments()
+    col.delete_many({"meeting_id": meeting_id})
+    if doc and doc.get("segments"):
+        col.insert_many(
             [
-                (meeting_id, row["owner_id"], i, s["start"], s["text"])
-                for i, s in enumerate(json.loads(row["segments"]))
-            ],
+                {
+                    "meeting_id": meeting_id,
+                    "owner_id": doc["owner_id"],
+                    "title": doc.get("title"),
+                    "filename": doc.get("filename"),
+                    "seg_index": i,
+                    "start": s["start"],
+                    "text": s["text"],
+                }
+                for i, s in enumerate(doc["segments"])
+            ]
         )
 
 
-def claim_next(db_path: Path | None = None) -> str | None:
-    """Atomically lease the next runnable job and mark it PROCESSING.
-
-    Runnable means QUEUED (and past any retry delay), or PROCESSING with an
-    expired lease — its worker died, so the job is picked up again. This is
-    the visibility-timeout pattern SQS uses: no startup sweep is needed, and
-    it's safe with any number of worker processes. BEGIN IMMEDIATE takes the
-    write lock up front, so two workers can never lease the same job.
-    """
-    now = time.time()
-    conn = get_connection(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        # Jobs whose worker died repeatedly are abandoned, not retried forever.
-        conn.execute(
-            "UPDATE meetings SET status = ?, error_message = ?, updated_at = ?, processing_completed_at = ? "
-            "WHERE status = ? AND lease_until < ? AND attempts >= ?",
-            (
-                MeetingStatus.FAILED,
-                "Processing was interrupted repeatedly and has been abandoned.",
-                _now(),
-                _now(),
-                MeetingStatus.PROCESSING,
-                now,
-                config.MAX_JOB_ATTEMPTS,
-            ),
+def claim_next() -> str | None:
+    """Lease the next runnable job and mark it PROCESSING (see job_queue)."""
+    for _ in range(10):
+        job_id, attempts, abandoned = job_queue.claim(
+            lease_seconds=config.LEASE_SECONDS, max_attempts=config.MAX_JOB_ATTEMPTS
         )
-        # Priority: finished live recordings first (someone just pressed Stop
-        # and is watching), then the owner with the fewest jobs running (one
-        # user's batch can't take every worker), then oldest first.
-        row = conn.execute(
-            "SELECT id FROM meetings m WHERE "
-            "((status = ? AND (not_before IS NULL OR not_before <= ?)) OR (status = ? AND lease_until < ?)) "
-            "ORDER BY (source = 'recording') DESC, "
-            "(SELECT COUNT(*) FROM meetings p WHERE p.owner_id = m.owner_id AND p.status = ? "
-            " AND p.lease_until >= ?) ASC, "
-            "created_at ASC, id ASC LIMIT 1",
-            (MeetingStatus.QUEUED, now, MeetingStatus.PROCESSING, now, MeetingStatus.PROCESSING, now),
-        ).fetchone()
-        if row is None:
-            conn.commit()  # keep any abandonments made above
+        now = _now()
+        if abandoned:
+            mongo.meetings().update_many(
+                {"_id": {"$in": abandoned}, "status": MeetingStatus.PROCESSING},
+                {
+                    "$set": {
+                        "status": MeetingStatus.FAILED,
+                        "error_message": "Processing was interrupted repeatedly and has been abandoned.",
+                        "updated_at": now,
+                        "processing_completed_at": now,
+                    }
+                },
+            )
+        if job_id is None:
             return None
-        conn.execute(
-            "UPDATE meetings SET status = ?, stage = ?, attempts = attempts + 1, lease_until = ?, "
-            "not_before = NULL, processing_started_at = ?, updated_at = ? WHERE id = ?",
-            (MeetingStatus.PROCESSING, "starting", now + config.LEASE_SECONDS, _now(), _now(), row["id"]),
+        claimed = mongo.meetings().update_one(
+            {"_id": job_id, "status": {"$in": [MeetingStatus.QUEUED, MeetingStatus.PROCESSING]}},
+            {
+                "$set": {
+                    "status": MeetingStatus.PROCESSING,
+                    "stage": "starting",
+                    "attempts": attempts,
+                    "processing_started_at": now,
+                    "updated_at": now,
+                }
+            },
         )
-        conn.commit()
-        return row["id"]
-    finally:
-        conn.close()
+        if claimed.matched_count:
+            return job_id
+        job_queue.finish(job_id)  # deleted or already finished: drop it, take the next one
+    return None
 
 
-def renew_lease(meeting_id: str, db_path: Path | None = None) -> None:
+def renew_lease(meeting_id: str) -> None:
     """Heartbeat: extend a running job's lease so it isn't taken over."""
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "UPDATE meetings SET lease_until = ? WHERE id = ? AND status = ?",
-            (time.time() + config.LEASE_SECONDS, meeting_id, MeetingStatus.PROCESSING),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    job_queue.renew(meeting_id, config.LEASE_SECONDS)
 
 
-def defer(meeting_id: str, delay_seconds: float, reason: str, db_path: Path | None = None) -> None:
+def defer(meeting_id: str, delay_seconds: float, reason: str) -> None:
     """Put a job back on the queue to retry after a delay (provider out of
     capacity). Doesn't count as a failed attempt."""
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "UPDATE meetings SET status = ?, stage = ?, not_before = ?, lease_until = NULL, "
-            "attempts = MAX(attempts - 1, 0), updated_at = ? WHERE id = ?",
-            (MeetingStatus.QUEUED, reason, time.time() + delay_seconds, _now(), meeting_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    doc = mongo.meetings().find_one_and_update(
+        {"_id": meeting_id},
+        [
+            {
+                "$set": {
+                    "status": MeetingStatus.QUEUED,
+                    "stage": reason,
+                    "updated_at": _now(),
+                    "attempts": {"$max": [{"$subtract": [{"$ifNull": ["$attempts", 0]}, 1]}, 0]},
+                }
+            }
+        ],
+        projection={"owner_id": 1, "source": 1, "created_at": 1, "attempts": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    if doc is None:
+        return
+    if not job_queue.is_queued(meeting_id):
+        _enqueue(doc)
+    job_queue.retry_later(meeting_id, delay_seconds)
 
 
-def queue_depth(db_path: Path | None = None) -> int:
-    conn = get_connection(db_path)
-    try:
-        return conn.execute("SELECT COUNT(*) FROM meetings WHERE status = ?", (MeetingStatus.QUEUED,)).fetchone()[0]
-    finally:
-        conn.close()
+def queue_depth() -> int:
+    return job_queue.depth()
 
 
-def queue_stats(db_path: Path | None = None) -> dict:
+def recover_queue() -> int:
+    """Re-enqueue jobs MongoDB says are waiting but Redis doesn't know about
+    (Redis lost its data). Returns how many were restored."""
+    stale = datetime.now(UTC) - timedelta(seconds=config.LEASE_SECONDS)
+    restored = 0
+    for doc in mongo.meetings().find(
+        {
+            "$or": [
+                {"status": MeetingStatus.QUEUED},
+                {"status": MeetingStatus.PROCESSING, "updated_at": {"$lt": stale.isoformat()}},
+            ]
+        },
+        {"owner_id": 1, "source": 1, "created_at": 1, "attempts": 1},
+    ):
+        if not job_queue.is_queued(doc["_id"]):
+            _enqueue(doc)
+            restored += 1
+    return restored
+
+
+def queue_stats() -> dict:
     """Numbers for /metrics: counts by status, oldest waiting job, recent durations."""
-    conn = get_connection(db_path)
-    try:
-        by_status = {
-            r["status"]: r["n"] for r in conn.execute("SELECT status, COUNT(*) AS n FROM meetings GROUP BY status")
-        }
-        oldest = conn.execute(
-            "SELECT MIN(created_at) FROM meetings WHERE status = ?", (MeetingStatus.QUEUED,)
-        ).fetchone()[0]
-        cutoff = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-        durations = conn.execute(
-            "SELECT processing_started_at, processing_completed_at FROM meetings "
-            "WHERE status = ? AND processing_completed_at > ?",
-            (MeetingStatus.COMPLETED, cutoff),
-        ).fetchall()
-        audio, sent, tokens = conn.execute(
-            "SELECT COALESCE(SUM(json_extract(usage, '$.audio_seconds')), 0), "
-            "COALESCE(SUM(json_extract(usage, '$.audio_sent_seconds')), 0), "
-            "COALESCE(SUM(json_extract(usage, '$.llm_tokens')), 0) FROM meetings WHERE usage IS NOT NULL"
-        ).fetchone()
-        cache_hits = conn.execute("SELECT COALESCE(SUM(hits), 0) FROM answer_cache").fetchone()[0]
-    finally:
-        conn.close()
+    col = mongo.meetings()
+    by_status = {d["_id"]: d["n"] for d in col.aggregate([{"$group": {"_id": "$status", "n": {"$sum": 1}}}])}
+    oldest = col.find_one({"status": MeetingStatus.QUEUED}, {"created_at": 1}, sort=[("created_at", 1)])
+    cutoff = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     secs = [
-        (datetime.fromisoformat(r[1]) - datetime.fromisoformat(r[0])).total_seconds()
-        for r in durations
-        if r[0] and r[1]
+        (
+            datetime.fromisoformat(d["processing_completed_at"]) - datetime.fromisoformat(d["processing_started_at"])
+        ).total_seconds()
+        for d in col.find(
+            {"status": MeetingStatus.COMPLETED, "processing_completed_at": {"$gt": cutoff}},
+            {"processing_started_at": 1, "processing_completed_at": 1},
+        )
+        if d.get("processing_started_at") and d.get("processing_completed_at")
     ]
+    totals = next(
+        col.aggregate(
+            [
+                {
+                    "$group": {
+                        "_id": None,
+                        "audio": {"$sum": {"$ifNull": ["$usage.audio_seconds", 0]}},
+                        "sent": {"$sum": {"$ifNull": ["$usage.audio_sent_seconds", 0]}},
+                        "tokens": {"$sum": {"$ifNull": ["$usage.llm_tokens", 0]}},
+                    }
+                }
+            ]
+        ),
+        {"audio": 0, "sent": 0, "tokens": 0},
+    )
     return {
         "by_status": by_status,
         "oldest_queued_seconds": (
-            (datetime.now(UTC) - datetime.fromisoformat(oldest)).total_seconds() if oldest else 0.0
+            (datetime.now(UTC) - datetime.fromisoformat(oldest["created_at"])).total_seconds() if oldest else 0.0
         ),
         "completed_last_hour": len(secs),
         "avg_processing_seconds_last_hour": sum(secs) / len(secs) if secs else 0.0,
-        "audio_seconds_total": audio,
-        "audio_seconds_sent_total": sent,
-        "llm_tokens_total": tokens,
-        "answer_cache_hits_total": cache_hits,
+        "audio_seconds_total": totals["audio"],
+        "audio_seconds_sent_total": totals["sent"],
+        "llm_tokens_total": totals["tokens"],
+        "answer_cache_hits_total": int(r().get(key("stats", "answer_cache_hits")) or 0),
     }
 
 
-def set_stage(meeting_id: str, stage: str, db_path: Path | None = None) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute("UPDATE meetings SET stage = ?, updated_at = ? WHERE id = ?", (stage, _now(), meeting_id))
-        conn.commit()
-    finally:
-        conn.close()
+def set_stage(meeting_id: str, stage: str) -> None:
+    _set(meeting_id, {"stage": stage})
 
 
-def save_segments(meeting_id: str, segments: list, audio_seconds: float | None, db_path: Path | None = None) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "UPDATE meetings SET segments = ?, audio_seconds = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(segments), audio_seconds, _now(), meeting_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def save_segments(meeting_id: str, segments: list, audio_seconds: float | None) -> None:
+    _set(meeting_id, {"segments": segments, "audio_seconds": audio_seconds})
 
 
-def audio_in_use(file_hash: str, exclude_id: str, db_path: Path | None = None) -> bool:
+def audio_in_use(file_hash: str, exclude_id: str) -> bool:
     """True if another meeting with this audio is still waiting to be processed."""
-    conn = get_connection(db_path)
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM meetings WHERE file_hash = ? AND id != ? AND status IN (?, ?, ?) LIMIT 1",
-            (file_hash, exclude_id, MeetingStatus.UPLOADED, MeetingStatus.QUEUED, MeetingStatus.PROCESSING),
-        ).fetchone()
-        return row is not None
-    finally:
-        conn.close()
+    return (
+        mongo.meetings().find_one(
+            {"file_hash": file_hash, "_id": {"$ne": exclude_id}, "status": {"$in": _WAITING}}, {"_id": 1}
+        )
+        is not None
+    )
 
 
-def delete_meeting(meeting_id: str, db_path: Path | None = None) -> Meeting | None:
-    """Delete one meeting row (and its search entry). Returns the deleted
-    meeting so the caller can clean up its audio file, or None if absent."""
-    meeting = get_meeting(meeting_id, db_path)
+def delete_meeting(meeting_id: str) -> Meeting | None:
+    """Delete a meeting with its search lines, recording pieces, queued job and
+    cached answers. Returns the deleted meeting (so the caller can remove its
+    audio file), or None if absent."""
+    meeting = get_meeting(meeting_id)
     if meeting is None:
         return None
-    conn = get_connection(db_path)
-    try:
-        conn.execute("DELETE FROM meetings_fts WHERE meeting_id = ?", (meeting_id,))
-        conn.execute("DELETE FROM segments_fts WHERE meeting_id = ?", (meeting_id,))
-        conn.execute("DELETE FROM recording_chunks WHERE meeting_id = ?", (meeting_id,))
-        # Cached answers quote the meeting; drop them (and cross-meeting ones of this owner).
-        conn.execute(
-            "DELETE FROM answer_cache WHERE meeting_id = ? OR (meeting_id IS NULL AND owner_id = ?)",
-            (meeting_id, meeting.owner_id),
-        )
-        conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
-        conn.commit()
-    finally:
-        conn.close()
+    mongo.segments().delete_many({"meeting_id": meeting_id})
+    mongo.recording_chunks().delete_many({"meeting_id": meeting_id})
+    job_queue.remove(meeting_id)
+    _forget_answers(meeting_id, meeting.owner_id)
+    mongo.meetings().delete_one({"_id": meeting_id})
     return meeting
 
 
-def purge_older_than(days: int, db_path: Path | None = None) -> list[Meeting]:
+def purge_older_than(days: int) -> list[Meeting]:
     """Delete finished meetings older than `days`, and live recordings that
-    were started but never finished more than a day ago. Returns what was deleted."""
+    were started but never finished more than a day ago. Returns what was deleted.
+    (Cached answers expire on their own in Redis.)"""
     cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
     abandoned = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    conn = get_connection(db_path)
-    try:
-        ids = [
-            r["id"]
-            for r in conn.execute(
-                "SELECT id FROM meetings WHERE (created_at < ? AND status IN (?, ?)) "
-                "OR (updated_at < ? AND status = ?)",
-                (cutoff, MeetingStatus.COMPLETED, MeetingStatus.FAILED, abandoned, MeetingStatus.RECORDING),
-            )
-        ]
-        conn.execute("DELETE FROM answer_cache WHERE created_at < ?", (time.time() - days * 86400,))
-        conn.commit()
-    finally:
-        conn.close()
-    return [m for m in (delete_meeting(i, db_path) for i in ids) if m is not None]
-
-
-def save_chapters(meeting_id: str, chapters: list, db_path: Path | None = None) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "UPDATE meetings SET chapters = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(chapters), _now(), meeting_id),
+    ids = [
+        d["_id"]
+        for d in mongo.meetings().find(
+            {
+                "$or": [
+                    {"created_at": {"$lt": cutoff}, "status": {"$in": [MeetingStatus.COMPLETED, MeetingStatus.FAILED]}},
+                    {"updated_at": {"$lt": abandoned}, "status": MeetingStatus.RECORDING},
+                ]
+            },
+            {"_id": 1},
         )
-        conn.commit()
-    finally:
-        conn.close()
+    ]
+    return [m for m in (delete_meeting(i) for i in ids) if m is not None]
 
 
-def save_notes_cache(meeting_id: str, cache: dict, db_path: Path | None = None) -> None:
+def save_chapters(meeting_id: str, chapters: list) -> None:
+    _set(meeting_id, {"chapters": chapters})
+
+
+def save_notes_cache(meeting_id: str, cache: dict) -> None:
     """Checkpoint finished section summaries, so a retry only redoes what's missing.
     Merged into what's stored, so concurrent writers (a live pre-summary and
     the worker) never erase each other's sections."""
-    _merge_json(meeting_id, "notes_cache", cache, lambda old, new: {**old, **new}, db_path, touch=False)
+    _merge_field(meeting_id, "notes_cache", cache, lambda old, new: {**old, **new}, touch=False)
 
 
-def add_usage(meeting_id: str, delta: dict, db_path: Path | None = None) -> None:
+def add_usage(meeting_id: str, delta: dict) -> None:
     """Add provider usage (tokens, audio seconds) to a meeting's running totals."""
-    _merge_json(meeting_id, "usage", delta, merge_usage, db_path, touch=True)
+    _merge_field(meeting_id, "usage", delta, merge_usage, touch=True)
 
 
-def _merge_json(meeting_id, column, value, combine, db_path, *, touch: bool) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(f"SELECT {column} FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
-        if row is None:
-            conn.rollback()
+def _merge_field(meeting_id, field, value, combine, *, touch: bool) -> None:
+    """Read-merge-write with optimistic concurrency: the write only lands if
+    nobody changed the field in between; otherwise read again and retry."""
+    col = mongo.meetings()
+    for _ in range(20):
+        doc = col.find_one({"_id": meeting_id}, {field: 1})
+        if doc is None:
             return
-        merged = combine(json.loads(row[0]) if row[0] else {}, value)
-        sql = f"UPDATE meetings SET {column} = ?" + (", updated_at = ?" if touch else "") + " WHERE id = ?"
-        conn.execute(sql, (json.dumps(merged), _now(), meeting_id) if touch else (json.dumps(merged), meeting_id))
-        conn.commit()
-    finally:
-        conn.close()
+        current = doc.get(field)
+        fields = {field: combine(current or {}, value)}
+        if touch:
+            fields["updated_at"] = _now()
+        if col.update_one({"_id": meeting_id, field: current}, {"$set": fields}).matched_count:
+            return
+    raise RuntimeError(f"could not update {field} of {meeting_id}: too much contention")
 
 
-def get_version(meeting_id: str, db_path: Path | None = None) -> dict | None:
+def get_version(meeting_id: str) -> dict | None:
     """Just enough to answer a conditional GET without loading the transcript."""
-    conn = get_connection(db_path)
-    try:
-        row = conn.execute(
-            "SELECT owner_id, status, stage, updated_at FROM meetings WHERE id = ?", (meeting_id,)
-        ).fetchone()
-    finally:
-        conn.close()
-    return dict(row) if row else None
+    doc = mongo.meetings().find_one({"_id": meeting_id}, {"owner_id": 1, "status": 1, "stage": 1, "updated_at": 1})
+    if doc is None:
+        return None
+    return {k: doc.get(k) for k in ("owner_id", "status", "stage", "updated_at")}
 
 
-def owner_backlog(owner_id: str, db_path: Path | None = None) -> int:
+def owner_backlog(owner_id: str) -> int:
     """Meetings this owner has waiting or in progress."""
-    conn = get_connection(db_path)
-    try:
-        return conn.execute(
-            "SELECT COUNT(*) FROM meetings WHERE owner_id = ? AND status IN (?, ?, ?)",
-            (owner_id, MeetingStatus.UPLOADED, MeetingStatus.QUEUED, MeetingStatus.PROCESSING),
-        ).fetchone()[0]
-    finally:
-        conn.close()
+    return mongo.meetings().count_documents({"owner_id": owner_id, "status": {"$in": _WAITING}})
 
 
-# ---- answer cache ----
+# ---- answer cache (Redis, expires with the retention period) ----
 
 
-def cached_answer(key: str, db_path: Path | None = None) -> dict | None:
-    conn = get_connection(db_path)
-    try:
-        row = conn.execute("SELECT answer, sources FROM answer_cache WHERE key = ?", (key,)).fetchone()
-        if row is None:
-            return None
-        conn.execute("UPDATE answer_cache SET hits = hits + 1 WHERE key = ?", (key,))
-        conn.commit()
-        return {"answer": row["answer"], "sources": json.loads(row["sources"])}
-    finally:
-        conn.close()
+def cached_answer(cache_key: str) -> dict | None:
+    raw = r().get(key("ans", cache_key))
+    if raw is None:
+        return None
+    r().incr(key("stats", "answer_cache_hits"))
+    return json.loads(raw)
 
 
-def store_answer(
-    key: str, owner_id: str, meeting_id: str | None, answer: str, sources: list, db_path: Path | None = None
-) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "INSERT OR REPLACE INTO answer_cache (key, owner_id, meeting_id, answer, sources, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (key, owner_id, meeting_id, answer, json.dumps(sources), time.time()),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def store_answer(cache_key: str, owner_id: str, meeting_id: str | None, answer: str, sources: list) -> None:
+    ttl = max(config.RETENTION_DAYS, 1) * 86400
+    index = key("ans", "m", meeting_id) if meeting_id else key("ans", "o", owner_id)
+    pipe = r().pipeline()
+    pipe.set(key("ans", cache_key), json.dumps({"answer": answer, "sources": sources}), ex=ttl)
+    pipe.sadd(index, cache_key)
+    pipe.expire(index, ttl)
+    pipe.execute()
 
 
-def search_segments(
-    owner_id: str, terms: list[str], limit: int = 30, meeting_id: str | None = None, db_path: Path | None = None
-) -> list[dict]:
-    """BM25-ranked transcript segments matching any of `terms`, for one owner
-    (optionally one meeting). Each hit: meeting_id, title, seg_index, start, text."""
+def _forget_answers(meeting_id: str, owner_id: str) -> None:
+    """Cached answers quote the meeting: drop them, and the owner's cross-meeting ones."""
+    indexes = [key("ans", "m", meeting_id), key("ans", "o", owner_id)]
+    cached = set().union(*(r().smembers(i) for i in indexes))
+    if cached:
+        r().delete(*(key("ans", c) for c in cached))
+    r().delete(*indexes)
+
+
+# ---- search ----
+
+
+def search_segments(owner_id: str, terms: list[str], limit: int = 30, meeting_id: str | None = None) -> list[dict]:
+    """BM25-ranked transcript lines matching any of `terms`, for one owner
+    (optionally one meeting). Each hit: meeting_id, title, filename, seg_index, start, text."""
     if not terms:
         return []
-    match = _scoped(" OR ".join(f'"{t}"' for t in terms), owner_id)
-    sql = (
-        "SELECT s.meeting_id, m.title, m.filename, s.seg_index, s.start, s.text "
-        "FROM segments_fts s JOIN meetings m ON m.id = s.meeting_id WHERE segments_fts MATCH ? "
-    )
-    params: list = [match]
+    filters = [{"equals": {"path": "owner_id", "value": owner_id}}]
     if meeting_id is not None:
-        sql += "AND s.meeting_id = ? "
-        params.append(meeting_id)
-    sql += "ORDER BY rank LIMIT ?"
-    params.append(limit)
-    conn = get_connection(db_path)
-    try:
-        return [dict(r) for r in conn.execute(sql, params).fetchall()]
-    finally:
-        conn.close()
+        filters.append({"equals": {"path": "meeting_id", "value": meeting_id}})
+    pipeline = [
+        {
+            "$search": {
+                "index": "segments_text",
+                "compound": {"must": [{"text": {"query": " ".join(terms), "path": "text"}}], "filter": filters},
+            }
+        },
+        {"$limit": limit},
+        {"$project": {"_id": 0, "meeting_id": 1, "title": 1, "filename": 1, "seg_index": 1, "start": 1, "text": 1}},
+    ]
+    return list(mongo.segments().aggregate(pipeline))
 
 
 # ---- live recording pieces ----
 
 
-def add_recording_chunk(
-    meeting_id: str, seq: int, offset_seconds: float, audio_path: str, file_hash: str, db_path: Path | None = None
-) -> bool:
+def add_recording_chunk(meeting_id: str, seq: int, offset_seconds: float, audio_path: str, file_hash: str) -> bool:
     """Register an uploaded piece. Returns False if this seq was already received
     (client retry), so a duplicate never double-counts audio."""
-    conn = get_connection(db_path)
     try:
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO recording_chunks (meeting_id, seq, offset_seconds, audio_path, file_hash, status) "
-            "VALUES (?, ?, ?, ?, ?, 'pending')",
-            (meeting_id, seq, offset_seconds, audio_path, file_hash),
+        mongo.recording_chunks().insert_one(
+            {
+                "meeting_id": meeting_id,
+                "seq": seq,
+                "offset_seconds": offset_seconds,
+                "audio_path": audio_path,
+                "file_hash": file_hash,
+                "status": "pending",
+                "segments": [],
+            }
         )
-        conn.commit()
-        return cur.rowcount == 1
-    finally:
-        conn.close()
+        return True
+    except DuplicateKeyError:
+        return False
 
 
-def save_chunk_segments(meeting_id: str, seq: int, segments: list, db_path: Path | None = None) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute(
-            "UPDATE recording_chunks SET status = 'done', segments = ? WHERE meeting_id = ? AND seq = ?",
-            (json.dumps(segments), meeting_id, seq),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def save_chunk_segments(meeting_id: str, seq: int, segments: list) -> None:
+    mongo.recording_chunks().update_one(
+        {"meeting_id": meeting_id, "seq": seq}, {"$set": {"status": "done", "segments": segments}}
+    )
 
 
-def list_recording_chunks(meeting_id: str, db_path: Path | None = None) -> list[dict]:
-    conn = get_connection(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT * FROM recording_chunks WHERE meeting_id = ? ORDER BY seq", (meeting_id,)
-        ).fetchall()
-    finally:
-        conn.close()
-    return [{**dict(r), "segments": json.loads(r["segments"]) if r["segments"] else []} for r in rows]
+def list_recording_chunks(meeting_id: str) -> list[dict]:
+    return list(mongo.recording_chunks().find({"meeting_id": meeting_id}, {"_id": 0}).sort("seq", 1))
 
 
-def chunk_audio_in_use(file_hash: str, db_path: Path | None = None) -> bool:
-    conn = get_connection(db_path)
-    try:
-        return (
-            conn.execute(
-                "SELECT 1 FROM recording_chunks WHERE file_hash = ? AND status = 'pending' LIMIT 1", (file_hash,)
-            ).fetchone()
-            is not None
-        )
-    finally:
-        conn.close()
+def chunk_audio_in_use(file_hash: str) -> bool:
+    return mongo.recording_chunks().find_one({"file_hash": file_hash, "status": "pending"}, {"_id": 1}) is not None

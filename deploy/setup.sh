@@ -4,8 +4,8 @@
 #   sudo bash setup.sh <domain> <allowed-origin>
 #   e.g. sudo bash setup.sh 3-7-91-183.sslip.io https://meeting-summarizer-recorder.vercel.app
 #
-# The Groq key lives in /etc/meeting-summarizer/secrets.env (GROQ_API_KEY=...),
-# which this script never touches.
+# Secrets live in /etc/meeting-summarizer/secrets.env, which this script never
+# touches:  GROQ_API_KEY=...  and  MONGODB_URI=mongodb+srv://... (MongoDB Atlas)
 set -euo pipefail
 
 DOMAIN="$1"
@@ -24,7 +24,24 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q python3-venv git caddy unattended-upgrades
+apt-get install -y -q python3-venv git caddy redis-server unattended-upgrades
+
+# Redis holds the job queue, so: localhost only, written to disk every second
+# (queued jobs survive a reboot), and a memory cap that refuses new writes
+# rather than silently evicting queued jobs.
+REDIS_CONF=/etc/redis/redis.conf
+if ! grep -q "# meeting-summarizer" "$REDIS_CONF"; then
+  cat >> "$REDIS_CONF" <<'EOF'
+# meeting-summarizer
+bind 127.0.0.1 -::1
+appendonly yes
+appendfsync everysec
+maxmemory 64mb
+maxmemory-policy noeviction
+EOF
+fi
+systemctl enable -q redis-server
+systemctl restart redis-server
 
 id app >/dev/null 2>&1 || useradd --system --home "$DATA_DIR" --shell /usr/sbin/nologin app
 install -d -o app -g app "$DATA_DIR"
@@ -48,15 +65,17 @@ WORKER_CONCURRENCY=1
 TRANSCRIBE_PARALLELISM=2
 TRUST_PROXY_HEADERS=true
 ALLOWED_ORIGINS=$ORIGIN
+REDIS_URL=redis://127.0.0.1:6379/0
 EOF
 touch "$CONF_DIR/secrets.env"
+grep -q "^MONGODB_URI=" "$CONF_DIR/secrets.env" || echo "WARNING: add MONGODB_URI=... to $CONF_DIR/secrets.env" >&2
 chown root:app "$CONF_DIR"/*.env && chmod 640 "$CONF_DIR"/*.env
 
 cat > /etc/systemd/system/meeting-summarizer.service <<EOF
 [Unit]
 Description=Meeting Summarizer
-After=network-online.target
-Wants=network-online.target
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
 
 [Service]
 User=app

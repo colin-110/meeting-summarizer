@@ -1,0 +1,16 @@
+# MongoDB (with Atlas Search and Vector Search) and Redis for local
+# development and tests:  docker compose -f docker-compose.dev.yml up -d
+services:
+  mongodb:
+    image: mongodb/mongodb-atlas-local:8.2
+    ports: ["27017:27017"]
+    volumes: [mongodb-data:/data/db]
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    volumes: [redis-data:/data]
+
+volumes:
+  mongodb-data:
+  redis-data:

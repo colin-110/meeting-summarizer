@@ -7,7 +7,7 @@ Upload or record a meeting and get a timestamped transcript, a summary, decision
 
 **Live app: https://meeting-summarizer-recorder.vercel.app**
 
-AI runs on Groq's free tier (Whisper + gpt-oss). The frontend is on Vercel; the API, workers and SQLite database run on one USD 5/month AWS Lightsail server, defined in CloudFormation. Tested at four levels — unit, real-browser, production smoke and load — on every push and daily against the live site.
+AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in MongoDB Atlas; the job queue, rate limits and caches in Redis. The frontend is on Vercel; the API and workers run on a USD 5/month AWS Lightsail server, defined in CloudFormation. Tested at four levels — unit, real-browser, production smoke and load — on every push and daily against the live site.
 
 ## Features
 
@@ -25,25 +25,30 @@ AI runs on Groq's free tier (Whisper + gpt-oss). The frontend is on Vercel; the 
 ## How it works
 
 ~~~text
-                 ┌──────────── SQLite (WAL) ─────────────┐
-Browser ─► web (N procs) ─►│ jobs · results · FTS5 · budgets · cache │◄─ worker (N procs)
-                           └─────────────────────────────────────────┘        │
-                                                                               ├─ ffmpeg: 16 kHz mono, pauses found in the same pass
-                                                                               ├─ long silences cut out, timestamps mapped back
-                                                                               ├─ Whisper: chunks in parallel
-                                                                               └─ gpt-oss: sections → merged notes (two model budgets)
+                       ┌─ MongoDB Atlas ── meetings · transcripts · notes · Atlas Search (BM25)
+Browser ─► web (N) ────┤
+                       └─ Redis ────────── job queue · rate limits · token budgets · locks · answer cache
+                                 ▲
+                         worker (N, any machine)
+                           ├─ ffmpeg: 16 kHz mono, pauses found in the same pass
+                           ├─ long silences cut out, timestamps mapped back
+                           ├─ Whisper: chunks in parallel
+                           └─ gpt-oss: sections → merged notes (two model budgets)
 ~~~
+
+Web and worker processes keep no state of their own, so either can run as many copies as needed, on as many machines as needed.
 
 ## Engineering decisions
 
 **Scaling**
-- **Durable queue with leases.** Jobs live in SQLite. Workers lease one with `BEGIN IMMEDIATE`; a heartbeat renews the lease while it runs. If a worker dies, the lease expires and another worker takes over — the visibility-timeout pattern SQS uses. Tested with real concurrent OS processes: every job runs exactly once.
-- **Web and workers scale separately.** Run the API with `RUN_WORKERS=false` and start any number of `python -m backend.app.worker` processes. Rate limits and provider budgets live in the database, so they hold across every process.
+- **Job queue in Redis, built the way BullMQ and Sidekiq are.** Sorted sets hold ready jobs (scored by when they may run) and running ones (scored by lease expiry); claiming is one Lua script, so it's atomic across any number of processes and machines. A heartbeat renews the lease; if a worker dies, the lease expires and the next claim hands the job to someone else — the visibility-timeout pattern SQS uses — or gives up after `MAX_JOB_ATTEMPTS`. Tested with four real OS processes racing: every job runs exactly once.
+- **MongoDB is the record, Redis is the scheduler.** Setting a meeting QUEUED enqueues it; COMPLETED or FAILED removes it, so the two can't drift. If Redis ever loses its data, workers rebuild the queue from MongoDB on start (tested). Idle workers block on Redis, so a new job is picked up within milliseconds wherever it was queued.
+- **Web and workers scale separately.** Run the API with `RUN_WORKERS=false` and start any number of `python -m backend.app.worker` processes, on any machine that can reach MongoDB and Redis. Rate limits, provider budgets and locks are Lua scripts in Redis, so they hold across every process.
 - **Fair scheduling.** A finished live recording is picked first (someone is waiting on it), then the user with the fewest jobs running, then the oldest. One user's batch of uploads can't take every worker, and each user can have at most `MAX_QUEUED_PER_OWNER` meetings waiting.
 - **Paced to the provider, not failed by it.** Groq's free tier allows 8,000 tokens/min per model. Every call reserves budget from a shared limiter, then settles to the real usage. When the provider is still out of capacity, the job is re-queued with a delay instead of failing.
 - **Two models, two budgets.** Each Groq model has its own per-minute limit. When the main model's budget is full, a call moves to the other model instead of waiting. Measured with two uploads at once on a tight budget: both done in 2.6 s, the second on the fallback model, instead of the second waiting about a minute.
 - **Backpressure.** Past `MAX_QUEUE_DEPTH` queued jobs, uploads get `503` + `Retry-After`. `/metrics` exposes queue depth, latency, token usage, audio skipped and cache hits in Prometheus format.
-- **Conditional GETs.** The status and meeting endpoints the UI polls send an `ETag`; an unchanged meeting is answered `304` with an empty body, checked from four small columns without loading the transcript. Browsers do this on their own, so the frontend has no code for it.
+- **Conditional GETs.** The status and meeting endpoints the UI polls send an `ETag`; an unchanged meeting is answered `304` with an empty body, checked from four small fields without loading the transcript. Browsers do this on their own, so the frontend has no code for it.
 
 **Pipeline**
 - **Checkpoints.** Each stage saves its output; a retry never re-transcribes audio or re-summarizes a finished section.
@@ -51,12 +56,12 @@ Browser ─► web (N procs) ─►│ jobs · results · FTS5 · budgets · cac
 - **Skip silence before transcription.** Pauses longer than 2 s are shortened to 0.6 s before audio is sent; Groq meters Whisper by audio length, and silence is where Whisper hallucinates. A timeline of every cut maps transcript timestamps back to the original recording, and the trimmed file's length is checked against it — any mismatch falls back to the untrimmed audio. Measured on a 91 s recording with long pauses: 61 s sent (33% less), and every line start within about 1 s of the truth (without skipping, the worst was off by 6.4 s).
 - **One decode pass.** 16 kHz mono shrinks audio ~10x, and pauses are detected in the same ffmpeg pass. Chunk boundaries snap to pauses so words aren't split. ffmpeg is the pinned static build from `imageio-ffmpeg`, so behaviour is the same on every machine (Ubuntu's ffmpeg 8.0.1 silently ignores the `aselect` filter).
 - **Long meetings within the token budget.** Transcripts are split into sections at segment boundaries, summarized individually, then merged — hierarchically if needed. Section titles become chapters.
-- **Retrieval for Q&A.** Questions search transcript segments (FTS5/BM25), add neighbouring lines, and send only those plus the meeting notes. Requests stay bounded however long the meetings are.
-- **Answer cache.** Answers are keyed by the question (ignoring case and punctuation) plus the exact excerpts sent. Asking again about unchanged meetings is free and instant (0.01 s vs 0.72 s); any change to the meetings changes the excerpts, so a stale answer is never served. Cached answers are deleted with their meeting.
+- **Search and Q&A retrieval with Atlas Search.** Lucene/BM25 over meetings (with highlighted snippets and match-as-you-type) and over individual transcript lines, filtered to the caller's meetings inside the index. Questions retrieve the best lines, add their neighbours, and send only those plus the meeting notes, so requests stay bounded however long the meetings are.
+- **Answer cache.** Answers are keyed by the question (ignoring case and punctuation) plus the exact excerpts sent. Asking again about unchanged meetings is free and instant (0.01 s vs 0.72 s); any change to the meetings changes the excerpts, so a stale answer is never served. Cached answers live in Redis, expire with the retention period, and are deleted with their meeting.
 - **Usage metering.** Every job records the audio it sent and the tokens it spent, per model, and the UI shows it.
 - **Hallucination filter.** Whisper invents phrases over silence; segments with high no-speech probability and low confidence are dropped.
 
-**Why no Kafka/Redis/Celery/Postgres:** one database already gives a durable queue, locking, rate limits, caching and search at this scale. Every extra service costs memory on a small VM and adds a failure mode. Postgres becomes worth it when the app needs more than one machine; the queue design (leases + `SKIP LOCKED`-style claiming) carries over directly.
+**Why MongoDB + Redis (and still no Kafka or Celery):** the first version kept everything in one SQLite file — queue, locks, limits, caches, full-text search — which was simple and fast but tied the app to one machine. Moving the record and search to MongoDB Atlas and the fast-changing shared state to Redis removes that limit without adding a broker: Redis already does everything Celery would, and Kafka solves a throughput problem this app doesn't have. Each store does what it's best at: documents and search in MongoDB, atomic counters, queues and expiring keys in Redis.
 
 **Privacy and cost:** meetings are private to a browser token (only its hash is stored); audio is deleted after processing; meetings and cached answers auto-delete after 30 days. `X-Forwarded-For` is ignored unless `TRUST_PROXY_HEADERS=true`, so clients can't dodge the per-IP limits.
 
@@ -69,11 +74,12 @@ cd meeting-summarizer
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 
+docker compose -f docker-compose.dev.yml up -d   # MongoDB (with Atlas Search) + Redis
 cp .env.example .env     # set GROQ_API_KEY (free at console.groq.com)
 uvicorn backend.app.main:app --reload
 ~~~
 
-ffmpeg comes with the `imageio-ffmpeg` package; nothing else to install.
+ffmpeg comes with the `imageio-ffmpeg` package. Locally, MongoDB runs as the official Atlas Local image, which has the same Atlas Search as the cloud.
 
 To run workers as their own processes: start the API with `RUN_WORKERS=false`, then run `python -m backend.app.worker` once per worker process.
 
@@ -85,8 +91,8 @@ backend/app/
   worker.py            standalone worker process (python -m backend.app.worker)
   api/                 HTTP routes: meetings, recordings, ask, health, /metrics
   services/            audio (ffmpeg), transcription, summarization, Q&A, queue workers
-  database/            SQLite schema, migrations, queries (queue, FTS5 search, caches)
-  utils/               shared rate limits and budgets, locks, retries, usage metering
+  database/            MongoDB (meetings, Atlas Search), Redis (job queue, answer cache), indexes
+  utils/               rate limits, token budgets and locks (Redis + Lua), retries, usage metering
 frontend/              plain HTML/CSS/JS; config.js says where the API is
 deploy/
   lightsail.yaml       CloudFormation: server, static IP, firewall
@@ -98,6 +104,7 @@ tests/
   load/                Locust load test
   fixtures/            25 s public-domain speech clip (LibriVox)
 .github/workflows/     CI on every push; daily production smoke test
+docker-compose.dev.yml MongoDB + Redis for development and tests
 ~~~
 
 ## Testing
@@ -106,14 +113,14 @@ Four layers, each catching what the one before can't:
 
 | Layer | What it checks | Run it |
 |---|---|---|
-| **Unit + API** (150 tests) | Services, queue, rate limits, budgets, API contracts, privacy, the worker process. Real ffmpeg and SQLite; the AI client is mocked. Fails under 90% branch coverage (currently 92%). | `pytest --cov` |
+| **Unit + API** (163 tests) | Services, the Redis queue (fair order, leases, retries, four processes racing, rebuilding after Redis data loss), Atlas Search, rate limits, budgets, API contracts, privacy, the worker process. Real ffmpeg, MongoDB and Redis; the AI client is mocked. Fails under 90% branch coverage (currently 91%). | `docker compose -f docker-compose.dev.yml up -d`<br>`pytest --cov` |
 | **Browser** (18 tests) | Real Chromium against the real server: upload, notes, ask (and the cache), ask across meetings, search, export, copy, delete, privacy between browsers, live recording with a fake microphone, phone/tablet/desktop layouts, no JS errors. Only the Groq network call is faked, so it's free and deterministic. | `playwright install chromium`<br>`pytest -m e2e --browser chromium` |
 | **Smoke** (12 tests) | The deployed site with the real AI: health, HTTPS redirect, CORS only for the frontend, a real 25 s clip transcribed and summarized, Q&A, export, another user gets 404, ETag/304. Cleans up after itself. Runs daily in CI. | `BASE_URL=https://3-7-91-183.sslip.io FRONTEND_URL=https://meeting-summarizer-recorder.vercel.app pytest -m live` |
 | **Load** | What browsers do most (status polling, opening meetings, search, the page) without spending AI quota. | `pip install locust`, then see `tests/load/locustfile.py` |
 
-Lint and formatting: `ruff check . && ruff format --check .`. CI runs lint, unit and browser tests on every push; Playwright traces of failed browser tests are kept as artifacts.
+Lint and formatting: `ruff check . && ruff format --check .`. CI runs lint, unit and browser tests on every push, with MongoDB and Redis as service containers; Playwright traces of failed browser tests are kept as artifacts.
 
-**Load test on the live USD 5 server** (from India to Mumbai, 60 s each):
+**Load test on the live USD 5 server** (from India to Mumbai, 60 s each; measured on the SQLite version, to be re-run on MongoDB + Redis):
 
 | Users | Requests/s | Failures | p50 | p95 | p99 | Server CPU |
 |---|---|---|---|---|---|---|
@@ -130,13 +137,17 @@ The tests were checked against deliberate bugs: breaking three things in the fro
 Browser ─► Vercel (static frontend)
    │
    └─ API calls ─► Lightsail, Mumbai (USD 5/month: 512 MB RAM, 2 vCPU, 20 GB)
-                     Caddy (HTTPS) ─► uvicorn: API + worker ─► SQLite on disk
+                     Caddy (HTTPS) ─► uvicorn: API + worker
+                                        ├─► Redis (same server, localhost only)
+                                        └─► MongoDB Atlas M0 (free, AWS Mumbai)
 ~~~
 
 - **Frontend:** Vercel serves `frontend/` and redeploys on every push to `main`. `frontend/config.js` points it at the API, and the server's `ALLOWED_ORIGINS` accepts only that origin.
 - **Server:** `deploy/lightsail.yaml` (CloudFormation) creates the instance, a static IP, and a firewall that opens only 80/443 to everyone and SSH to one IP (plus the Lightsail console's browser SSH). When your IP changes, re-run the `cloudformation deploy` line below with the new `SshCidr`.
 - **App:** `deploy/setup.sh` installs it on Ubuntu as a systemd service with Caddy for automatic HTTPS on an `sslip.io` name (no domain to buy) and 1 GB swap. It is safe to re-run; that's how a new version is deployed.
-- **Secrets:** the Groq key lives only in `/etc/meeting-summarizer/secrets.env` on the server.
+- **Redis** runs on the same server: localhost only, written to disk every second (queued jobs survive a reboot), capped at 64 MB with `noeviction`, so it refuses writes rather than silently dropping queued jobs.
+- **MongoDB** is a free Atlas M0 cluster in the same AWS region as the server.
+- **Secrets:** the Groq key and the MongoDB connection string live only in `/etc/meeting-summarizer/secrets.env` on the server.
 
 **Sized from measurements, not guesses.** Run locally with the server's settings, an 11-minute and a 48-minute recording peaked at 113 MB RAM and used 31 CPU-seconds in total; a 3-hour file's ffmpeg pass peaked at 37 MB. On the live server the app peaks around 95 MB and an 11-minute meeting is done in 13 s. Groq's free token limit runs out long before the USD 5 machine does.
 
@@ -148,22 +159,21 @@ aws cloudformation deploy --region ap-south-1 --stack-name meeting-summarizer \
   --parameter-overrides KeyPairName=<lightsail-key> SshCidr=<your-ip>/32
 scp deploy/setup.sh ubuntu@<ip>:/tmp/
 ssh ubuntu@<ip> 'sudo bash /tmp/setup.sh <ip-with-dashes>.sslip.io https://<app>.vercel.app'
-ssh ubuntu@<ip> 'echo "GROQ_API_KEY=..." | sudo tee /etc/meeting-summarizer/secrets.env >/dev/null && sudo systemctl restart meeting-summarizer'
+ssh ubuntu@<ip> 'printf "GROQ_API_KEY=...\nMONGODB_URI=mongodb+srv://...\n" | sudo tee /etc/meeting-summarizer/secrets.env >/dev/null && sudo systemctl restart meeting-summarizer'
 ~~~
 
 Deploy a new version: push to `main` (CI must be green), re-run the `setup.sh` line, then run the smoke tests (`pytest -m live`, or "Run workflow" on the smoke action).
 
 ## Build next
 
-- **Push status instead of polling.** Server-Sent Events from `/status`, so the UI updates the moment a stage changes.
-- **Postgres.** Port the queue (`claim_next` → `SELECT … FOR UPDATE SKIP LOCKED`) and FTS5 search (→ `tsvector`) to run on more than one machine.
+- **Search by meaning (in progress).** Embeddings in Atlas Vector Search with a LangChain retriever, combined with today's keyword search, so "costs" finds "budget".
+- **Push status instead of polling.** Redis pub/sub to Server-Sent Events, so the UI updates the moment a stage changes.
 - **Calendar export.** Turn action items with deadlines into an `.ics` file.
-- **Smarter cache.** Match questions by meaning (embeddings) instead of by exact words.
 
 ## Limits to know about
 
 - **The free AI tier is the real ceiling, not the app.** Measured: a short meeting's summary uses ~1,700–2,300 tokens, so each model's 8,000 tokens/min allows about 4 short summaries a minute, roughly 8 with the fallback model. An hour-long meeting takes several minutes of budget (spread across the meeting when it's recorded live). The limiter queues work instead of failing.
-- **One machine.** SQLite scales to many processes on one VM, not across machines. Moving past one VM means Postgres.
+- **Free-tier storage.** Atlas M0 gives 512 MB, which holds thousands of meetings (a 48-minute transcript with its notes is well under 1 MB). Redis runs on the app server; adding more app machines means pointing them all at one Redis (a managed one, or its own small server).
 - **CPU credits.** The USD 5 plan guarantees 5% CPU and bursts above it: about 137 requests/s in bursts, around 20/s sustained (see the load test above).
 - **No accounts.** Privacy uses an anonymous browser token; clearing browser storage loses access to your meetings.
 - **No speaker labels.** Groq's Whisper doesn't identify speakers.
@@ -171,4 +181,4 @@ Deploy a new version: push to `main` (CI must be green), re-run the `setup.sh` l
 
 ## Tech stack
 
-Python 3.12 · FastAPI · SQLite (WAL, FTS5) · ffmpeg · Groq Whisper and gpt-oss · plain HTML/CSS/JS · Pytest, Playwright, Locust, Ruff · GitHub Actions · Prometheus metrics · AWS Lightsail + CloudFormation · Caddy · Vercel
+Python 3.12 · FastAPI · MongoDB Atlas (Atlas Search) · Redis (Lua scripts) · ffmpeg · Groq Whisper and gpt-oss · plain HTML/CSS/JS · Pytest, Playwright, Locust, Ruff · GitHub Actions · Prometheus metrics · Docker (dev and CI services) · AWS Lightsail + CloudFormation · Caddy · Vercel

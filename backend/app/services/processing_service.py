@@ -1,7 +1,7 @@
 """Orchestrates one meeting's pipeline: transcribe -> summarize -> persist.
 
 Called by the worker threads (services/worker.py), which lease jobs from the
-SQLite-backed queue. Every stage checkpoints its output, so a retry (after a
+Redis job queue. Every stage checkpoints its output, so a retry (after a
 crash, a lease expiry, or a provider rate-limit pause) resumes where it left
 off instead of redoing — and re-paying for — finished work.
 """

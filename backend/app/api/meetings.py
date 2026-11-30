@@ -162,7 +162,6 @@ def upload_meeting(request: Request, audio: UploadFile = File(...), owner: str =
 
     meeting = create_meeting(filename, file_hash, audio_path, owner_id=owner)
     update_status(meeting.id, MeetingStatus.QUEUED)
-    request.app.state.workers.notify()
     log.info("meeting queued id=%s file_hash=%s", meeting.id, file_hash)
 
     return {"id": meeting.id, "status": MeetingStatus.QUEUED}
@@ -322,5 +321,4 @@ def finish_recording(meeting_id: str, request: Request, owner: str = Depends(own
         raise HTTPException(status_code=422, detail="Nothing was recorded.")
     _check_capacity()
     update_status(meeting_id, MeetingStatus.QUEUED)
-    request.app.state.workers.notify()
     return {"id": meeting_id, "status": MeetingStatus.QUEUED}

@@ -1,7 +1,6 @@
 import time
 
 from backend.app.core import config
-from backend.app.database.init_db import init_db
 from backend.app.database.meetings_repo import (
     create_meeting,
     get_meeting,
@@ -14,9 +13,7 @@ from backend.app.services import processing_service
 
 
 def _setup_db(tmp_path, monkeypatch):
-    db_path = tmp_path / "test.db"
-    monkeypatch.setattr(config, "DATABASE_PATH", db_path)
-    init_db(db_path)
+    """Nothing left to set up: conftest gives every test empty collections."""
 
 
 def test_run_happy_path_marks_completed(tmp_path, monkeypatch):
