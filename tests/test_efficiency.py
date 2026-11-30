@@ -25,6 +25,7 @@ from backend.app.models.meeting import MeetingStatus
 from backend.app.services import processing_service, qa_service, summarization_service
 from backend.app.utils import locks, rate_limit
 from backend.app.utils.usage import merge_usage, metering
+from tests.conftest import wait_indexed
 
 TOKEN = "e" * 32
 H = {"X-Owner-Token": TOKEN}
@@ -166,6 +167,7 @@ def _completed(owner=OWNER, title="Hiring"):
     save_segments(m.id, [{"start": 3.0, "end": 6.0, "text": "We agreed to hire two engineers."}], 6.0)
     save_summary(m.id, "Hiring plan.", ["Hire two engineers"], [], title=title)
     update_status(m.id, MeetingStatus.COMPLETED)
+    wait_indexed(m.id)
     return get_meeting(m.id)
 
 
@@ -209,12 +211,11 @@ def test_cache_is_per_owner_and_cleared_on_delete(app, monkeypatch):
 
     with TestClient(app, headers=H) as client:
         assert client.delete(f"/api/v1/meetings/{mine.id}").status_code == 204
-    from backend.app.database.connection import get_connection
+    from backend.app.core import config
+    from backend.app.database.redis_store import r
 
-    conn = get_connection()
-    left = conn.execute("SELECT COUNT(*) FROM answer_cache WHERE owner_id = ?", (OWNER,)).fetchone()[0]
-    conn.close()
-    assert left == 0
+    cached = [k for k in r().scan_iter(config.REDIS_PREFIX + ":ans:*") if ":ans:m:" not in k and ":ans:o:" not in k]
+    assert len(cached) == 1  # only the other owner's answer is left
 
 
 # ---- fair scheduling ----
@@ -358,7 +359,8 @@ def test_presummary_runs_once_at_a_time():
 def test_lock_expires_on_its_own():
     assert locks.try_acquire("x", 60) is not None
     assert locks.try_acquire("x", 60) is None
-    assert locks.try_acquire("y", -1) is not None  # already expired
+    assert locks.try_acquire("y", 0.05) is not None
+    time.sleep(0.1)  # its holder "crashed" without releasing it
     assert locks.try_acquire("y", 60) is not None
 
 

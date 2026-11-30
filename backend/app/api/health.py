@@ -2,7 +2,7 @@ from fastapi import APIRouter
 from fastapi.responses import PlainTextResponse
 
 from backend.app.core import config
-from backend.app.database.connection import get_connection
+from backend.app.database import mongo, redis_store
 from backend.app.database.meetings_repo import queue_stats
 from backend.app.utils.rate_limit import budget_used
 
@@ -11,16 +11,11 @@ router = APIRouter()
 
 @router.api_route("/health", methods=["GET", "HEAD"])
 def health() -> dict:
-    db_ok = True
-    try:
-        conn = get_connection()
-        conn.execute("SELECT 1")
-        conn.close()
-    except Exception:
-        db_ok = False
+    db_ok, redis_ok = mongo.ping(), redis_store.ping()
     return {
-        "status": "ok" if db_ok else "degraded",
+        "status": "ok" if db_ok and redis_ok else "degraded",
         "database": "ok" if db_ok else "unreachable",
+        "redis": "ok" if redis_ok else "unreachable",
     }
 
 

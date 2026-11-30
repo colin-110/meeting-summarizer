@@ -1,46 +1,33 @@
-"""A tiny cross-process lock with a time limit, stored in SQLite.
+"""A cross-process lock with a time limit, in Redis (SET NX PX).
 
 Used so only one process works on a given background task at a time (e.g.
-pre-summarizing a live recording), across several web and worker processes.
-The lock expires on its own, so a crashed holder never blocks anyone for long.
+pre-summarizing a live recording), across all web and worker processes. The
+lock expires on its own, so a crashed holder never blocks anyone for long,
+and only the holder can release it.
 """
 
-import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
 
-from backend.app.database.connection import get_connection
+from backend.app.database.redis_store import key, r
+
+_RELEASE = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
 
 
-def try_acquire(name: str, ttl_seconds: float, db_path: Path | None = None) -> str | None:
+def try_acquire(name: str, ttl_seconds: float) -> str | None:
     """Take the lock if it's free or expired. Returns a holder id, or None."""
     holder = uuid.uuid4().hex
-    now = time.time()
-    conn = get_connection(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT until FROM locks WHERE name = ?", (name,)).fetchone()
-        if row is not None and row["until"] > now:
-            conn.rollback()
-            return None
-        conn.execute(
-            "INSERT OR REPLACE INTO locks (name, holder, until) VALUES (?, ?, ?)", (name, holder, now + ttl_seconds)
-        )
-        conn.commit()
+    if r().set(key("lock", name), holder, nx=True, px=max(int(ttl_seconds * 1000), 1)):
         return holder
-    finally:
-        conn.close()
+    return None
 
 
-def release(name: str, holder: str, db_path: Path | None = None) -> None:
-    conn = get_connection(db_path)
-    try:
-        conn.execute("DELETE FROM locks WHERE name = ? AND holder = ?", (name, holder))
-        conn.commit()
-    finally:
-        conn.close()
+def release(name: str, holder: str) -> None:
+    r().eval(_RELEASE, 1, key("lock", name), holder)
 
 
 @contextmanager

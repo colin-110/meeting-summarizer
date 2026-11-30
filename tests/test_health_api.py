@@ -4,7 +4,6 @@ from backend.app.core import config
 
 
 def test_health_endpoint_reports_ok(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "test.db")
 
     from backend.app.main import app
 
@@ -13,8 +12,18 @@ def test_health_endpoint_reports_ok(tmp_path, monkeypatch):
 
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "ok"
-    assert body["database"] == "ok"
+    assert body == {"status": "ok", "database": "ok", "redis": "ok"}
+
+
+def test_health_reports_degraded_when_a_store_is_down(monkeypatch):
+    from backend.app.database import mongo, redis_store
+    from backend.app.main import app
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(redis_store, "ping", lambda: False)
+        assert client.get("/health").json() == {"status": "degraded", "database": "ok", "redis": "unreachable"}
+        monkeypatch.setattr(mongo, "ping", lambda: False)
+        assert client.get("/health").json()["database"] == "unreachable"
 
 
 def test_health_endpoint_supports_head(tmp_path, monkeypatch):
@@ -23,7 +32,6 @@ def test_health_endpoint_supports_head(tmp_path, monkeypatch):
     # framework version — confirmed live that it didn't here, which made
     # the monitor report the service as down every single check even
     # though GET worked fine. api_route with explicit methods fixes it.
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "test.db")
 
     from backend.app.main import app
 
@@ -40,7 +48,6 @@ def test_cors_headers_present_when_allowed_origins_configured(tmp_path, monkeypa
     # so later tests see the default (no CORS) app.
     import importlib
 
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "test.db")
     monkeypatch.setattr(config, "ALLOWED_ORIGINS", ["https://frontend.example.com"])
 
     main_module = importlib.import_module("backend.app.main")
@@ -55,7 +62,6 @@ def test_cors_headers_present_when_allowed_origins_configured(tmp_path, monkeypa
 
 
 def test_no_cors_headers_when_allowed_origins_unset(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "test.db")
 
     from backend.app.main import app
 

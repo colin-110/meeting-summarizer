@@ -311,20 +311,15 @@ def test_metrics_endpoint(app):
 
 
 def test_standalone_worker_process_drains_queue_and_stops_on_sigterm(tmp_path):
-    db = tmp_path / "w.db"
-    from backend.app.database.init_db import init_db
+    from backend.app.core import config
 
-    init_db(db)
-    ids = [create_meeting(f"{i}.mp3", f"w{i}", "x", db_path=db).id for i in range(3)]
+    ids = [create_meeting(f"{i}.mp3", f"w{i}", "x").id for i in range(3)]
     for i in ids:
-        update_status(i, MeetingStatus.QUEUED, db_path=db)
+        update_status(i, MeetingStatus.QUEUED)
 
     # A tiny launcher: real worker main(), with the pipeline faked to "complete" jobs.
     launcher = tmp_path / "launch.py"
     launcher.write_text(
-        "from pathlib import Path\n"
-        "from backend.app.core import config\n"
-        f"config.DATABASE_PATH = Path({str(db)!r})\n"
         "from backend.app.services import processing_service, worker\n"
         "from backend.app.database.meetings_repo import update_status\n"
         "processing_service.run = lambda mid: update_status(mid, 'COMPLETED')\n"
@@ -332,15 +327,17 @@ def test_standalone_worker_process_drains_queue_and_stops_on_sigterm(tmp_path):
         "from backend.app.worker import main\n"
         "main()\n"
     )
-    env = dict(os.environ, WORKER_CONCURRENCY="2", PYTHONPATH=os.pathsep.join(sys.path))
+    env = dict(
+        os.environ, WORKER_CONCURRENCY="2", REDIS_PREFIX=config.REDIS_PREFIX, PYTHONPATH=os.pathsep.join(sys.path)
+    )
     proc = subprocess.Popen([sys.executable, str(launcher)], env=env, cwd=os.getcwd())
     try:
         deadline = time.time() + 20
         while time.time() < deadline:
-            if all(get_meeting(i, db_path=db).status == "COMPLETED" for i in ids):
+            if all(get_meeting(i).status == "COMPLETED" for i in ids):
                 break
             time.sleep(0.1)
-        assert all(get_meeting(i, db_path=db).status == "COMPLETED" for i in ids)
+        assert all(get_meeting(i).status == "COMPLETED" for i in ids)
     finally:
         proc.send_signal(signal.SIGTERM)
         assert proc.wait(timeout=15) == 0

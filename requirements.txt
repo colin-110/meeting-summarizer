@@ -21,3 +21,6 @@ typing-inspection==0.4.4
 typing_extensions==4.16.0
 uvicorn==0.52.4
 imageio-ffmpeg==0.8.1
+pymongo==4.20.2
+dnspython==2.9.2
+redis==8.2.0

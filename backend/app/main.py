@@ -26,8 +26,8 @@ _FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    # Interrupted jobs need no startup sweep: their leases expire and any
-    # worker (here or in a separate worker process) picks them back up.
+    # Interrupted jobs need no startup sweep: their leases expire in Redis and
+    # any worker (here, in another process, or on another machine) picks them up.
     app.state.workers = WorkerPool(config.WORKER_CONCURRENCY if config.RUN_WORKERS else 0)
     app.state.workers.start()
     if not os.environ.get("GROQ_API_KEY"):
