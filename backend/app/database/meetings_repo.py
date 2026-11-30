@@ -5,6 +5,10 @@ lines are also copied into `segments`, one document per line, so Atlas Search
 can rank individual lines for Q&A. Status changes drive the Redis queue:
 setting QUEUED enqueues a job, COMPLETED/FAILED finishes it, so the queue
 can't drift from the record.
+
+What the UI polls (status, stage, the ETag inputs) is cached in Redis, so
+polling never reaches MongoDB while nothing changes. Every write to a meeting
+goes through this module and invalidates it (see _changed).
 """
 
 import json
@@ -176,6 +180,7 @@ def update_status(meeting_id: str, status: str, *, error_message: str | None = N
         projection={"owner_id": 1, "source": 1, "created_at": 1, "attempts": 1},
         return_document=ReturnDocument.AFTER,
     )
+    _changed(meeting_id)
     if doc is None:
         return
     if status == MeetingStatus.QUEUED:
@@ -186,6 +191,7 @@ def update_status(meeting_id: str, status: str, *, error_message: str | None = N
 
 def _set(meeting_id: str, fields: dict) -> None:
     mongo.meetings().update_one({"_id": meeting_id}, {"$set": {**fields, "updated_at": _now()}})
+    _changed(meeting_id)
 
 
 def save_transcript(meeting_id: str, transcript: str) -> None:
@@ -254,6 +260,7 @@ def claim_next() -> str | None:
                     }
                 },
             )
+            _changed(*abandoned)
         if job_id is None:
             return None
         claimed = mongo.meetings().update_one(
@@ -269,6 +276,7 @@ def claim_next() -> str | None:
             },
         )
         if claimed.matched_count:
+            _changed(job_id)
             return job_id
         job_queue.finish(job_id)  # deleted or already finished: drop it, take the next one
     return None
@@ -297,6 +305,7 @@ def defer(meeting_id: str, delay_seconds: float, reason: str) -> None:
         projection={"owner_id": 1, "source": 1, "created_at": 1, "attempts": 1},
         return_document=ReturnDocument.AFTER,
     )
+    _changed(meeting_id)
     if doc is None:
         return
     if not job_queue.is_queued(meeting_id):
@@ -403,6 +412,7 @@ def delete_meeting(meeting_id: str) -> Meeting | None:
     job_queue.remove(meeting_id)
     _forget_answers(meeting_id, meeting.owner_id)
     mongo.meetings().delete_one({"_id": meeting_id})
+    _changed(meeting_id)
     return meeting
 
 
@@ -456,16 +466,70 @@ def _merge_field(meeting_id, field, value, combine, *, touch: bool) -> None:
         if touch:
             fields["updated_at"] = _now()
         if col.update_one({"_id": meeting_id, field: current}, {"$set": fields}).matched_count:
+            _changed(meeting_id)
             return
     raise RuntimeError(f"could not update {field} of {meeting_id}: too much contention")
 
 
+# ---- version cache (Redis) ----
+#
+# mv:<id>  the fields below as JSON, for VERSION_TTL seconds
+# mg:<id>  a generation counter, bumped by every write to the meeting
+#
+# A reader notes the generation before reading MongoDB and only stores what
+# it read if the generation hasn't moved, so a read that raced a write can't
+# put an old version back after the write cleared it.
+
+_VERSION_FIELDS = ("owner_id", "status", "stage", "updated_at", "error_message")
+VERSION_TTL = 300  # also bounds staleness if a process dies between write and invalidate
+
+_FILL = """
+if (redis.call('GET', KEYS[1]) or '') == ARGV[1] then
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+  return 1
+end
+return 0
+"""
+
+
+def _changed(*meeting_ids: str) -> None:
+    """Call after every write to a meeting: its cached version is now stale."""
+    if not meeting_ids:
+        return
+    pipe = r().pipeline()
+    for meeting_id in meeting_ids:
+        pipe.incr(key("mg", meeting_id))
+        pipe.expire(key("mg", meeting_id), VERSION_TTL * 2)
+        pipe.delete(key("mv", meeting_id))
+    pipe.execute()
+
+
+def _fill_version(meeting_id: str, generation: str, version: dict) -> bool:
+    return bool(
+        r().eval(
+            _FILL,
+            2,
+            key("mg", meeting_id),
+            key("mv", meeting_id),
+            generation,
+            json.dumps(version),
+            VERSION_TTL,
+        )
+    )
+
+
 def get_version(meeting_id: str) -> dict | None:
-    """Just enough to answer a conditional GET without loading the transcript."""
-    doc = mongo.meetings().find_one({"_id": meeting_id}, {"owner_id": 1, "status": 1, "stage": 1, "updated_at": 1})
+    """What the UI polls (status, stage, error) plus what the ETag is made of,
+    without loading the transcript. Served from Redis while nothing changes."""
+    cached, generation = r().mget(key("mv", meeting_id), key("mg", meeting_id))
+    if cached is not None:
+        return json.loads(cached)
+    doc = mongo.meetings().find_one({"_id": meeting_id}, {f: 1 for f in _VERSION_FIELDS})
     if doc is None:
         return None
-    return {k: doc.get(k) for k in ("owner_id", "status", "stage", "updated_at")}
+    version = {f: doc.get(f) for f in _VERSION_FIELDS}
+    _fill_version(meeting_id, generation or "", version)
+    return version
 
 
 def owner_backlog(owner_id: str) -> int:
