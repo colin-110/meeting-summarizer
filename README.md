@@ -7,7 +7,7 @@ Upload or record a meeting and get a timestamped transcript, a summary, decision
 
 **Live app: https://meeting-summarizer-recorder.vercel.app**
 
-AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in MongoDB Atlas; the job queue, rate limits and caches in Redis. The frontend is on Vercel; the API and workers run on a USD 5/month AWS Lightsail server, defined in CloudFormation. Tested at four levels — unit, real-browser, production smoke and load — on every push and daily against the live site.
+AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in MongoDB Atlas, with questions answered from passages found by keyword (Atlas Search) and by meaning (Voyage AI embeddings in Atlas Vector Search, through LangChain); the job queue, rate limits and caches are in Redis. The frontend is on Vercel; the API and workers run on a USD 5/month AWS Lightsail server, defined in CloudFormation. Tested at four levels — unit, real-browser, production smoke and load — on every push and daily against the live site.
 
 ## Features
 
@@ -15,7 +15,7 @@ AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in Mon
 - **Upload** — MP3, WAV, M4A, MP4, WebM, OGG, FLAC up to 200 MB
 - **Timestamped transcript** and structured notes: summary, decisions, action items (owner + deadline), open questions
 - **Long meetings** — summarized section by section, with timestamped chapters
-- **Ask this meeting, or all of them** — answers from the relevant transcript passages, with clickable sources
+- **Ask this meeting, or all of them** — answers from the relevant transcript passages, found by keyword and by meaning ("costs" finds where people said "budget"), with clickable sources
 - **Full-text search** across every meeting, with highlighted snippets
 - **Export** to Markdown, copy summary, delete a meeting
 - **Private by default** — each browser gets a random token; meetings are only visible to the token that created them (only its hash is stored)
@@ -25,7 +25,7 @@ AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in Mon
 ## How it works
 
 ~~~text
-                       ┌─ MongoDB Atlas ── meetings · transcripts · notes · Atlas Search (BM25)
+                       ┌─ MongoDB Atlas ── meetings · transcripts · notes · Atlas Search (BM25) · Vector Search (passages)
 Browser ─► web (N) ────┤
                        └─ Redis ────────── job queue · rate limits · token budgets · locks · status and answer caches
                                  ▲
@@ -33,7 +33,8 @@ Browser ─► web (N) ────┤
                            ├─ ffmpeg: 16 kHz mono, pauses found in the same pass
                            ├─ long silences cut out, timestamps mapped back
                            ├─ Whisper: chunks in parallel
-                           └─ gpt-oss: sections → merged notes (two model budgets)
+                           ├─ gpt-oss: sections → merged notes (two model budgets)
+                           └─ indexer (one at a time): passages → Voyage embeddings, paced to the free tier
 ~~~
 
 Web and worker processes keep no state of their own, so either can run as many copies as needed, on as many machines as needed.
@@ -57,11 +58,13 @@ Web and worker processes keep no state of their own, so either can run as many c
 - **One decode pass.** 16 kHz mono shrinks audio ~10x, and pauses are detected in the same ffmpeg pass. Chunk boundaries snap to pauses so words aren't split. ffmpeg is the pinned static build from `imageio-ffmpeg`, so behaviour is the same on every machine (Ubuntu's ffmpeg 8.0.1 silently ignores the `aselect` filter).
 - **Long meetings within the token budget.** Transcripts are split into sections at segment boundaries, summarized individually, then merged — hierarchically if needed. Section titles become chapters.
 - **Search and Q&A retrieval with Atlas Search.** Lucene/BM25 over meetings (with highlighted snippets and match-as-you-type) and over individual transcript lines, filtered to the caller's meetings inside the index. Questions retrieve the best lines, add their neighbours, and send only those plus the meeting notes, so requests stay bounded however long the meetings are.
+- **Q&A retrieval by meaning, with LangChain.** Each finished meeting is split into passages of about 80 words, plus one passage of its notes, embedded with Voyage AI (`voyage-4-lite`, 512 dimensions) and stored in MongoDB with an Atlas Vector Search index, so there's no separate vector database. A question is embedded the same way, and LangChain's `MongoDBAtlasVectorSearch` retriever returns the closest passages, filtered to the asker's meetings inside the index. Keyword and meaning rankings are merged with reciprocal rank fusion, so "what did we say about costs?" also finds the part where everyone said "budget", and a line both agree on ranks first.
+- **Sized for the free embeddings tier.** Voyage's free trial allows 3 requests and 10K tokens a minute, so meaning is used for questions (one embedding each, and Groq already limits questions to a few a minute) and not for search-as-you-type, which would use that up in seconds. Embedding runs in the background: one indexer across all processes (a Redis lock), batched to the shared token budget, leaving one request and a fifth of the tokens of every minute for questions. It also backfills older meetings, and re-indexes everything if the model or size changes. Query embeddings are cached in Redis. LangChain is only loaded when a key is set; without one, or when the provider is busy or failing, questions fall back to keyword retrieval. Embeddings go through a small LangChain `Embeddings` class over HTTP, because the official integration downloads a HuggingFace tokenizer just to size batches, and the shared budget is what has to size them here.
 - **Answer cache.** Answers are keyed by the question (ignoring case and punctuation) plus the exact excerpts sent. Asking again about unchanged meetings is free and instant (0.01 s vs 0.72 s); any change to the meetings changes the excerpts, so a stale answer is never served. Cached answers live in Redis, expire with the retention period, and are deleted with their meeting.
 - **Usage metering.** Every job records the audio it sent and the tokens it spent, per model, and the UI shows it.
 - **Hallucination filter.** Whisper invents phrases over silence; segments with high no-speech probability and low confidence are dropped.
 
-**Why MongoDB + Redis (and still no Kafka or Celery):** the first version kept everything in one SQLite file — queue, locks, limits, caches, full-text search — which was simple and fast but tied the app to one machine. Moving the record and search to MongoDB Atlas and the fast-changing shared state to Redis removes that limit without adding a broker: Redis already does everything Celery would, and Kafka solves a throughput problem this app doesn't have. Each store does what it's best at: documents and search in MongoDB, atomic counters, queues and expiring keys in Redis.
+**Why MongoDB + Redis (and still no Kafka or Celery):** the first version kept everything in one SQLite file — queue, locks, limits, caches, full-text search — which was simple and fast but tied the app to one machine. Moving the record and search to MongoDB Atlas and the fast-changing shared state to Redis removes that limit without adding a broker: Redis already does everything Celery would, and Kafka solves a throughput problem this app doesn't have. Each store does what it's best at: documents and search in MongoDB, atomic counters, queues and expiring keys in Redis. Retrieval by meaning lives in the same MongoDB (Atlas Vector Search), so there's no separate vector database to run or keep in sync.
 
 **Privacy and cost:** meetings are private to a browser token (only its hash is stored); audio is deleted after processing; meetings and cached answers auto-delete after 30 days. `X-Forwarded-For` is ignored unless `TRUST_PROXY_HEADERS=true`, so clients can't dodge the per-IP limits.
 
@@ -90,7 +93,7 @@ backend/app/
   main.py              FastAPI app; serves the API and the frontend
   worker.py            standalone worker process (python -m backend.app.worker)
   api/                 HTTP routes: meetings, recordings, ask, health, /metrics
-  services/            audio (ffmpeg), transcription, summarization, Q&A, queue workers
+  services/            audio (ffmpeg), transcription, summarization, Q&A, retrieval by meaning (LangChain), queue workers
   database/            MongoDB (meetings, Atlas Search), Redis (job queue, status and answer caches), indexes
   utils/               rate limits, token budgets and locks (Redis + Lua), retries, usage metering
 frontend/              plain HTML/CSS/JS; config.js says where the API is
@@ -113,7 +116,7 @@ Four layers, each catching what the one before can't:
 
 | Layer | What it checks | Run it |
 |---|---|---|
-| **Unit + API** (179 tests) | Services, the Redis queue (fair order, leases, retries, four processes racing, rebuilding after Redis data loss), the status cache (every write invalidates it, a racing read can't restore an old status, polling makes no MongoDB reads), Atlas Search, rate limits, budgets, API contracts, privacy, the worker process. Real ffmpeg, MongoDB and Redis; the AI client is mocked. Fails under 90% branch coverage (currently 92%). | `docker compose -f docker-compose.dev.yml up -d`<br>`pytest --cov` |
+| **Unit + API** (209 tests) | Services, the Redis queue (fair order, leases, retries, four processes racing, rebuilding after Redis data loss), the status cache (every write invalidates it, a racing read can't restore an old status, polling makes no MongoDB reads), Atlas Search, retrieval by meaning on real Atlas Vector Search (found where keywords miss, never another user's meetings, falls back to keywords when the provider is busy, indexing leaves room for questions, a meeting deleted mid-indexing leaves nothing behind), rate limits, budgets, API contracts, privacy, the worker process. Real ffmpeg, MongoDB and Redis; the AI and embeddings clients are faked. Fails under 90% branch coverage (currently 92%). | `docker compose -f docker-compose.dev.yml up -d`<br>`pytest --cov` |
 | **Browser** (18 tests) | Real Chromium against the real server: upload, notes, ask (and the cache), ask across meetings, search, export, copy, delete, privacy between browsers, live recording with a fake microphone, phone/tablet/desktop layouts, no JS errors. Only the Groq network call is faked, so it's free and deterministic. | `playwright install chromium`<br>`pytest -m e2e --browser chromium` |
 | **Smoke** (12 tests) | The deployed site with the real AI: health, HTTPS redirect, CORS only for the frontend, a real 25 s clip transcribed and summarized, Q&A, export, another user gets 404, ETag/304. Cleans up after itself. Runs daily in CI. | `BASE_URL=https://3-7-91-183.sslip.io FRONTEND_URL=https://meeting-summarizer-recorder.vercel.app pytest -m live` |
 | **Load** | What browsers do most (status polling, opening meetings, search, the page) without spending AI quota. | `pip install locust`, then see `tests/load/locustfile.py` |
@@ -166,7 +169,7 @@ Deploy a new version: push to `main` (CI must be green), re-run the `setup.sh` l
 
 ## Build next
 
-- **Search by meaning (in progress).** Embeddings in Atlas Vector Search with a LangChain retriever, combined with today's keyword search, so "costs" finds "budget".
+- **Search box by meaning too.** The same passages and index would serve it; it needs the higher embeddings limit that comes with a payment method on the Atlas organization (2,000 requests a minute instead of 3).
 - **Push status instead of polling.** Redis pub/sub to Server-Sent Events, so the UI updates the moment a stage changes.
 - **Calendar export.** Turn action items with deadlines into an `.ics` file.
 
@@ -174,6 +177,8 @@ Deploy a new version: push to `main` (CI must be green), re-run the `setup.sh` l
 
 - **The free AI tier is the real ceiling, not the app.** Measured: a short meeting's summary uses ~1,700–2,300 tokens, so each model's 8,000 tokens/min allows about 4 short summaries a minute, roughly 8 with the fallback model. An hour-long meeting takes several minutes of budget (spread across the meeting when it's recorded live). The limiter queues work instead of failing.
 - **Free-tier database throughput.** Measured from the server, the Atlas M0 cluster serves about 110 operations/s before requests start to queue. Polling is served from Redis, so it's search, listing and writes that use that budget. A paid tier lifts it without code changes.
+- **Free-tier search indexes.** Atlas M0 allows three Atlas Search and Vector Search indexes, and this uses all three (meetings, transcript lines, passages).
+- **Free-tier embeddings.** Without a payment method, Voyage allows 3 requests and 10K tokens a minute, so a backlog of long meetings is indexed slowly (roughly a minute per hour of meeting). Until a meeting is indexed, questions about it use keyword retrieval.
 - **Free-tier storage.** Atlas M0 gives 512 MB, which holds thousands of meetings (a 48-minute transcript with its notes is well under 1 MB). Redis runs on the app server; adding more app machines means pointing them all at one Redis (a managed one, or its own small server).
 - **CPU credits.** The USD 5 plan guarantees 5% CPU and bursts above it: about 137 requests/s in bursts, around 20/s sustained (see the load test above).
 - **No accounts.** Privacy uses an anonymous browser token; clearing browser storage loses access to your meetings.
@@ -182,4 +187,4 @@ Deploy a new version: push to `main` (CI must be green), re-run the `setup.sh` l
 
 ## Tech stack
 
-Python 3.12 · FastAPI · MongoDB Atlas (Atlas Search) · Redis (Lua scripts) · ffmpeg · Groq Whisper and gpt-oss · plain HTML/CSS/JS · Pytest, Playwright, Locust, Ruff · GitHub Actions · Prometheus metrics · Docker (dev and CI services) · AWS Lightsail + CloudFormation · Caddy · Vercel
+Python 3.12 · FastAPI · MongoDB Atlas (Atlas Search, Vector Search) · Redis (Lua scripts) · LangChain · Voyage AI embeddings · ffmpeg · Groq Whisper and gpt-oss · plain HTML/CSS/JS · Pytest, Playwright, Locust, Ruff · GitHub Actions · Prometheus metrics · Docker (dev and CI services) · AWS Lightsail + CloudFormation · Caddy · Vercel

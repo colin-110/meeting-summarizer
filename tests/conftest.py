@@ -52,7 +52,7 @@ def _isolated_data(monkeypatch):
     from backend.app.core import config
     from backend.app.database import mongo
 
-    for name in ("meetings", "segments", "recording_chunks"):
+    for name in ("meetings", "segments", "passages", "recording_chunks"):
         mongo.db()[name].delete_many({})
     prefix = f"test:{_RUN}:{uuid.uuid4().hex[:8]}"
     monkeypatch.setattr(config, "REDIS_PREFIX", prefix)

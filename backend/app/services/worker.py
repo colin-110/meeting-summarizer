@@ -14,7 +14,7 @@ from backend.app.core import config
 from backend.app.core.logging import get_logger
 from backend.app.database import job_queue
 from backend.app.database.meetings_repo import claim_next, purge_older_than, recover_queue, renew_lease
-from backend.app.services import processing_service
+from backend.app.services import processing_service, semantic
 from backend.app.utils import locks
 
 log = get_logger(__name__)
@@ -31,6 +31,7 @@ class WorkerPool:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._last_purge = 0.0
+        self._indexer = semantic.Indexer()
 
     def start(self) -> None:
         if self._concurrency > 0:
@@ -39,10 +40,13 @@ class WorkerPool:
             t = threading.Thread(target=self._loop, name=f"worker-{i}", daemon=True)
             t.start()
             self._threads.append(t)
+        if self._concurrency > 0:
+            self._indexer.start()  # embeds finished meetings for Q&A (no-op without a key)
         log.info("started %d worker thread(s)", self._concurrency)
 
     def stop(self) -> None:
         self._stop.set()
+        self._indexer.stop()
         for t in self._threads:
             t.join(timeout=5)
 

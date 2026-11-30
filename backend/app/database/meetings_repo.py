@@ -408,6 +408,7 @@ def delete_meeting(meeting_id: str) -> Meeting | None:
     if meeting is None:
         return None
     mongo.segments().delete_many({"meeting_id": meeting_id})
+    mongo.passages().delete_many({"meeting_id": meeting_id})
     mongo.recording_chunks().delete_many({"meeting_id": meeting_id})
     job_queue.remove(meeting_id)
     _forget_answers(meeting_id, meeting.owner_id)
@@ -565,6 +566,32 @@ def _forget_answers(meeting_id: str, owner_id: str) -> None:
     if cached:
         r().delete(*(key("ans", c) for c in cached))
     r().delete(*indexes)
+
+
+# ---- passages for retrieval by meaning (see services/semantic.py) ----
+
+
+def meetings_to_embed(version: str, *, skip: str | None = None, limit: int = 5) -> list[str]:
+    """Completed meetings whose passages aren't embedded with `version` yet
+    (ignoring ones marked `skip`), oldest first."""
+    docs = (
+        mongo.meetings()
+        .find({"status": MeetingStatus.COMPLETED, "semantic": {"$nin": [version, skip]}}, {"_id": 1})
+        .sort([("created_at", 1)])
+        .limit(limit)
+    )
+    return [d["_id"] for d in docs]
+
+
+def mark_embedded(meeting_id: str, version: str) -> bool:
+    """Record that a meeting's passages are embedded. False if it was deleted meanwhile."""
+    matched = mongo.meetings().update_one({"_id": meeting_id}, {"$set": {"semantic": version}}).matched_count
+    _changed(meeting_id)
+    return bool(matched)
+
+
+def delete_passages(meeting_id: str) -> None:
+    mongo.passages().delete_many({"meeting_id": meeting_id})
 
 
 # ---- search ----
