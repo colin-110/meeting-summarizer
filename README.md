@@ -27,7 +27,7 @@ AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in Mon
 ~~~text
                        ┌─ MongoDB Atlas ── meetings · transcripts · notes · Atlas Search (BM25)
 Browser ─► web (N) ────┤
-                       └─ Redis ────────── job queue · rate limits · token budgets · locks · answer cache
+                       └─ Redis ────────── job queue · rate limits · token budgets · locks · status and answer caches
                                  ▲
                          worker (N, any machine)
                            ├─ ffmpeg: 16 kHz mono, pauses found in the same pass
@@ -48,7 +48,7 @@ Web and worker processes keep no state of their own, so either can run as many c
 - **Paced to the provider, not failed by it.** Groq's free tier allows 8,000 tokens/min per model. Every call reserves budget from a shared limiter, then settles to the real usage. When the provider is still out of capacity, the job is re-queued with a delay instead of failing.
 - **Two models, two budgets.** Each Groq model has its own per-minute limit. When the main model's budget is full, a call moves to the other model instead of waiting. Measured with two uploads at once on a tight budget: both done in 2.6 s, the second on the fallback model, instead of the second waiting about a minute.
 - **Backpressure.** Past `MAX_QUEUE_DEPTH` queued jobs, uploads get `503` + `Retry-After`. `/metrics` exposes queue depth, latency, token usage, audio skipped and cache hits in Prometheus format.
-- **Conditional GETs.** The status and meeting endpoints the UI polls send an `ETag`; an unchanged meeting is answered `304` with an empty body, checked from four small fields without loading the transcript. Browsers do this on their own, so the frontend has no code for it.
+- **Polling never reaches MongoDB.** The UI polls a meeting's status every 2 s. Status, stage, error and the `ETag` inputs are cached in Redis, so a poll is one Redis read, and an unchanged meeting is answered `304` with an empty body (browsers send `If-None-Match` on their own, so the frontend has no code for it). Every write to a meeting bumps a generation counter and drops the cached copy; a reader only stores what it read if the generation hasn't moved, so a read that raced a write can't put an old status back. This was found by load testing: the free Atlas cluster served about 110 operations/s from the server, and at 300 users polling queued behind it (p50 1.6 s). With the cache, the same test gives p50 39 ms (see below).
 
 **Pipeline**
 - **Checkpoints.** Each stage saves its output; a retry never re-transcribes audio or re-summarizes a finished section.
@@ -91,7 +91,7 @@ backend/app/
   worker.py            standalone worker process (python -m backend.app.worker)
   api/                 HTTP routes: meetings, recordings, ask, health, /metrics
   services/            audio (ffmpeg), transcription, summarization, Q&A, queue workers
-  database/            MongoDB (meetings, Atlas Search), Redis (job queue, answer cache), indexes
+  database/            MongoDB (meetings, Atlas Search), Redis (job queue, status and answer caches), indexes
   utils/               rate limits, token budgets and locks (Redis + Lua), retries, usage metering
 frontend/              plain HTML/CSS/JS; config.js says where the API is
 deploy/
@@ -113,21 +113,21 @@ Four layers, each catching what the one before can't:
 
 | Layer | What it checks | Run it |
 |---|---|---|
-| **Unit + API** (163 tests) | Services, the Redis queue (fair order, leases, retries, four processes racing, rebuilding after Redis data loss), Atlas Search, rate limits, budgets, API contracts, privacy, the worker process. Real ffmpeg, MongoDB and Redis; the AI client is mocked. Fails under 90% branch coverage (currently 91%). | `docker compose -f docker-compose.dev.yml up -d`<br>`pytest --cov` |
+| **Unit + API** (179 tests) | Services, the Redis queue (fair order, leases, retries, four processes racing, rebuilding after Redis data loss), the status cache (every write invalidates it, a racing read can't restore an old status, polling makes no MongoDB reads), Atlas Search, rate limits, budgets, API contracts, privacy, the worker process. Real ffmpeg, MongoDB and Redis; the AI client is mocked. Fails under 90% branch coverage (currently 92%). | `docker compose -f docker-compose.dev.yml up -d`<br>`pytest --cov` |
 | **Browser** (18 tests) | Real Chromium against the real server: upload, notes, ask (and the cache), ask across meetings, search, export, copy, delete, privacy between browsers, live recording with a fake microphone, phone/tablet/desktop layouts, no JS errors. Only the Groq network call is faked, so it's free and deterministic. | `playwright install chromium`<br>`pytest -m e2e --browser chromium` |
 | **Smoke** (12 tests) | The deployed site with the real AI: health, HTTPS redirect, CORS only for the frontend, a real 25 s clip transcribed and summarized, Q&A, export, another user gets 404, ETag/304. Cleans up after itself. Runs daily in CI. | `BASE_URL=https://3-7-91-183.sslip.io FRONTEND_URL=https://meeting-summarizer-recorder.vercel.app pytest -m live` |
 | **Load** | What browsers do most (status polling, opening meetings, search, the page) without spending AI quota. | `pip install locust`, then see `tests/load/locustfile.py` |
 
 Lint and formatting: `ruff check . && ruff format --check .`. CI runs lint, unit and browser tests on every push, with MongoDB and Redis as service containers; Playwright traces of failed browser tests are kept as artifacts.
 
-**Load test on the live USD 5 server** (from India to Mumbai, 60 s each; measured on the SQLite version, to be re-run on MongoDB + Redis):
+**Load test on the live USD 5 server** (from India to Mumbai, 60 s each, MongoDB Atlas M0 + Redis):
 
 | Users | Requests/s | Failures | p50 | p95 | p99 | Server CPU |
 |---|---|---|---|---|---|---|
-| 50 | 24 | 0 | 34 ms | 120 ms | 920 ms | ~5% |
-| 300 | 137 | 0 | 38 ms | 150 ms | 340 ms | ~34% |
+| 50 | 24 | 0 | 38 ms | 49 ms | 190 ms | ~5% |
+| 300 | 138 | 0 | 39 ms | 60 ms | 220 ms | ~27% |
 
-The app's memory stayed at 84 MB and it never restarted. The catch is CPU credits: the plan guarantees 5% CPU and bursts above it, so 137 requests/s holds for bursts, while sustained traffic would settle around 20 requests/s. The AI quota runs out long before either.
+Before the status cache, 300 users got 79 requests/s at p50 1.6 s and p95 2.5 s, with the CPU 80% idle: requests were waiting on the free Atlas cluster, not the server. For comparison, the earlier SQLite version did 137 requests/s at p95 150 ms. The app's memory stayed around 74 MB, Redis used under 2 MB, and nothing restarted. The catch is CPU credits: the plan guarantees 5% CPU and bursts above it, so 137 requests/s holds for bursts, while sustained traffic would settle around 20 requests/s. The AI quota runs out long before either.
 
 The tests were checked against deliberate bugs: breaking three things in the frontend made 7 of the 18 browser tests fail.
 
@@ -173,6 +173,7 @@ Deploy a new version: push to `main` (CI must be green), re-run the `setup.sh` l
 ## Limits to know about
 
 - **The free AI tier is the real ceiling, not the app.** Measured: a short meeting's summary uses ~1,700–2,300 tokens, so each model's 8,000 tokens/min allows about 4 short summaries a minute, roughly 8 with the fallback model. An hour-long meeting takes several minutes of budget (spread across the meeting when it's recorded live). The limiter queues work instead of failing.
+- **Free-tier database throughput.** Measured from the server, the Atlas M0 cluster serves about 110 operations/s before requests start to queue. Polling is served from Redis, so it's search, listing and writes that use that budget. A paid tier lifts it without code changes.
 - **Free-tier storage.** Atlas M0 gives 512 MB, which holds thousands of meetings (a 48-minute transcript with its notes is well under 1 MB). Redis runs on the app server; adding more app machines means pointing them all at one Redis (a managed one, or its own small server).
 - **CPU credits.** The USD 5 plan guarantees 5% CPU and bursts above it: about 137 requests/s in bursts, around 20/s sustained (see the load test above).
 - **No accounts.** Privacy uses an anonymous browser token; clearing browser storage loses access to your meetings.
