@@ -105,11 +105,12 @@ def _check_owner_backlog(owner: str) -> None:
         )
 
 
-def _conditional(meeting_id: str, owner: str, request: Request, response: Response) -> Response | None:
-    """ETag support for the endpoints the UI polls. The version check reads
-    four small columns, so an unchanged meeting is answered with 304 without
-    loading or sending its transcript. Browsers revalidate automatically
-    (Cache-Control: no-cache), so the frontend needs no code for this."""
+def _conditional(meeting_id: str, owner: str, request: Request, response: Response) -> tuple[Response | None, dict]:
+    """ETag support for the endpoints the UI polls. The version is a few small
+    fields cached in Redis, so an unchanged meeting is answered with 304
+    without touching MongoDB or sending its transcript. Browsers revalidate
+    automatically (Cache-Control: no-cache), so the frontend needs no code for
+    this. Returns (the 304 response or None, the version)."""
     version = get_version(meeting_id)
     if version is None or version["owner_id"] != owner:
         raise HTTPException(status_code=404, detail=f"No meeting found with id '{meeting_id}'.")
@@ -117,9 +118,9 @@ def _conditional(meeting_id: str, owner: str, request: Request, response: Respon
     etag = 'W/"' + hashlib.sha256(raw.encode()).hexdigest()[:20] + '"'
     headers = {"ETag": etag, "Cache-Control": "private, no-cache", "Vary": "X-Owner-Token"}
     if etag in request.headers.get("if-none-match", ""):
-        return Response(status_code=304, headers=headers)
+        return Response(status_code=304, headers=headers), version
     response.headers.update(headers)
-    return None
+    return None, version
 
 
 def _limit(key: str, max_requests: int, window_seconds: int, message: str) -> None:
@@ -179,12 +180,14 @@ def get_meetings(
 
 @router.get("/{meeting_id}/status", response_model=MeetingStatusOut)
 def get_meeting_status(meeting_id: str, request: Request, response: Response, owner: str = Depends(owner_id)):
-    return _conditional(meeting_id, owner, request, response) or _get_or_404(meeting_id, owner)
+    not_modified, version = _conditional(meeting_id, owner, request, response)
+    return not_modified or {"id": meeting_id, **version}  # all from the cached version
 
 
 @router.get("/{meeting_id}", response_model=MeetingDetailOut)
 def get_meeting_detail(meeting_id: str, request: Request, response: Response, owner: str = Depends(owner_id)):
-    return _conditional(meeting_id, owner, request, response) or _get_or_404(meeting_id, owner)
+    not_modified, _ = _conditional(meeting_id, owner, request, response)
+    return not_modified or _get_or_404(meeting_id, owner)
 
 
 @router.post("/{meeting_id}/ask", response_model=AskOut)
