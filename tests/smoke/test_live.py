@@ -60,7 +60,7 @@ def meeting(http):
 
 
 def test_health(http):
-    assert http.get("/health").json() == {"status": "ok", "database": "ok"}
+    assert http.get("/health").json() == {"status": "ok", "database": "ok", "redis": "ok"}
     assert http.head("/health").status_code == 200  # uptime monitors use HEAD
 
 

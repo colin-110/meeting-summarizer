@@ -34,7 +34,6 @@ def test_worker_process_starts_and_stops_cleanly_on_sigterm(tmp_path):
         else:
             raise AssertionError("worker never reported ready:\n" + "".join(lines))
 
-        assert (tmp_path / "app.db").exists(), "the worker creates the database on start"
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=20)
         assert proc.returncode == 0

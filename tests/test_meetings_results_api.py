@@ -3,7 +3,6 @@ import hashlib
 from fastapi.testclient import TestClient
 
 from backend.app.core import config
-from backend.app.database.init_db import init_db
 from backend.app.database.meetings_repo import create_meeting, save_summary, save_transcript, update_status
 from backend.app.models.meeting import MeetingStatus
 
@@ -14,7 +13,6 @@ OWNER = hashlib.sha256(TOKEN.encode()).hexdigest()
 
 def _app(tmp_path, monkeypatch):
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
-    monkeypatch.setattr(config, "DATABASE_PATH", tmp_path / "test.db")
     monkeypatch.setattr(config, "AUDIO_DIR", tmp_path / "audio")
 
     from backend.app.main import app
@@ -23,9 +21,6 @@ def _app(tmp_path, monkeypatch):
 
 
 def _seed_completed_meeting(tmp_path, monkeypatch):
-    db_path = tmp_path / "test.db"
-    init_db(db_path)
-    monkeypatch.setattr(config, "DATABASE_PATH", db_path)
 
     meeting = create_meeting("standup.mp3", "hash1", "audio/standup.mp3", owner_id=OWNER)
     save_transcript(meeting.id, "hello team")
@@ -71,9 +66,6 @@ def test_get_meeting_detail_returns_full_result(tmp_path, monkeypatch):
 
 
 def test_get_meeting_detail_includes_title_and_open_questions(tmp_path, monkeypatch):
-    db_path = tmp_path / "test.db"
-    init_db(db_path)
-    monkeypatch.setattr(config, "DATABASE_PATH", db_path)
 
     meeting = create_meeting("standup.mp3", "hash2", "audio/standup.mp3", owner_id=OWNER)
     save_transcript(meeting.id, "hello team")

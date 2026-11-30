@@ -34,7 +34,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "data")).resolve()
 # upload limit no longer has to match Groq's 25 MB per-request audio cap.
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "200"))
 
-# Worker threads pulling jobs from the SQLite-backed queue. Keep low on Groq's free tier.
+# Worker threads pulling jobs from the Redis queue. Keep low on Groq's free tier.
 WORKER_CONCURRENCY = int(os.environ.get("WORKER_CONCURRENCY", "2"))
 # Seconds of audio per transcription request, and how many requests run in parallel.
 CHUNK_SECONDS = int(os.environ.get("CHUNK_SECONDS", "600"))
@@ -104,5 +104,13 @@ ALLOWED_ORIGINS = [origin.strip() for origin in os.environ.get("ALLOWED_ORIGINS"
 # behind a reverse proxy that sets it; otherwise clients could spoof it.
 TRUST_PROXY_HEADERS = os.environ.get("TRUST_PROXY_HEADERS", "false").lower() == "true"
 
-DATABASE_PATH = DATA_DIR / "app.db"
+# MongoDB stores meetings and runs search (Atlas Search / Vector Search).
+# Atlas: mongodb+srv://... ; locally: docker-compose.dev.yml.
+MONGODB_URI = os.environ.get("MONGODB_URI", "mongodb://localhost:27017/?directConnection=true")
+MONGODB_DB = os.environ.get("MONGODB_DB", "meeting_summarizer")
+# Redis runs the job queue, rate limits, provider budgets, locks and caches.
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+# Every Redis key starts with this, so several apps (or test runs) can share one Redis.
+REDIS_PREFIX = os.environ.get("REDIS_PREFIX", "ms")
+
 AUDIO_DIR = DATA_DIR / "audio"

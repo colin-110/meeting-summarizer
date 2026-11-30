@@ -1,12 +1,10 @@
-"""Background workers that drain the SQLite-backed job queue.
+"""Background workers that drain the Redis job queue.
 
-The queue is just the `meetings` table: an upload inserts a QUEUED row and
-workers atomically lease the oldest one (meetings_repo.claim_next). While a
-job runs, a heartbeat renews its lease; if the worker dies, the lease
-expires and any other worker — in this process or another — takes it over.
-Because the queue lives in the database, jobs survive restarts, and workers
-can run inside the web process or as separate processes
-(`python -m backend.app.worker`). No Redis/Celery needed.
+An upload sets its meeting QUEUED, which enqueues a job (see job_queue).
+Workers lease the next job atomically; while it runs, a heartbeat renews the
+lease. If the worker dies, the lease expires and any other worker — in this
+process, another process, or another machine — takes it over. Idle workers
+block on Redis, so a new job is picked up immediately wherever it was queued.
 """
 
 import threading
@@ -14,13 +12,15 @@ import time
 
 from backend.app.core import config
 from backend.app.core.logging import get_logger
-from backend.app.database.meetings_repo import claim_next, purge_older_than, renew_lease
+from backend.app.database import job_queue
+from backend.app.database.meetings_repo import claim_next, purge_older_than, recover_queue, renew_lease
 from backend.app.services import processing_service
+from backend.app.utils import locks
 
 log = get_logger(__name__)
 
-# Idle workers re-check the queue this often. A separate worker process can't
-# be woken directly by the web process, so this bounds pickup latency.
+# Longest an idle worker waits before re-checking (delayed retries come due
+# without anyone enqueueing, so idle workers still look now and then).
 _IDLE_POLL_SECONDS = 1.0
 _PURGE_INTERVAL_SECONDS = 3600
 
@@ -29,11 +29,12 @@ class WorkerPool:
     def __init__(self, concurrency: int):
         self._concurrency = concurrency
         self._stop = threading.Event()
-        self._wake = threading.Event()
         self._threads: list[threading.Thread] = []
         self._last_purge = 0.0
 
     def start(self) -> None:
+        if self._concurrency > 0:
+            self._recover()
         for i in range(self._concurrency):
             t = threading.Thread(target=self._loop, name=f"worker-{i}", daemon=True)
             t.start()
@@ -42,13 +43,16 @@ class WorkerPool:
 
     def stop(self) -> None:
         self._stop.set()
-        self._wake.set()
         for t in self._threads:
             t.join(timeout=5)
 
-    def notify(self) -> None:
-        """Wake an idle worker right away instead of waiting for the next poll."""
-        self._wake.set()
+    def _recover(self) -> None:
+        try:
+            with locks.held("queue-recovery", 60) as got:
+                if got and (restored := recover_queue()):
+                    log.warning("restored %d job(s) to the queue from MongoDB", restored)
+        except Exception:
+            log.exception("queue recovery failed")
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -56,12 +60,11 @@ class WorkerPool:
                 meeting_id = claim_next()
                 if meeting_id is None:
                     self._maybe_purge()
-                    self._wake.wait(_IDLE_POLL_SECONDS)
-                    self._wake.clear()
+                    job_queue.wait_for_work(_IDLE_POLL_SECONDS)
                     continue
                 self._run_with_heartbeat(meeting_id)
             except Exception:
-                # A bug must never kill the worker thread.
+                # A bug (or Redis/MongoDB briefly unreachable) must never kill the worker thread.
                 log.exception("worker loop error")
                 time.sleep(_IDLE_POLL_SECONDS)
 
@@ -90,7 +93,10 @@ class WorkerPool:
         if now - self._last_purge < _PURGE_INTERVAL_SECONDS:
             return
         self._last_purge = now
-        deleted = purge_older_than(config.RETENTION_DAYS)
+        with locks.held("retention-purge", 600) as got:
+            if not got:
+                return  # another process is purging
+            deleted = purge_older_than(config.RETENTION_DAYS)
         for meeting in deleted:
             processing_service.release_audio(meeting, force=True)
         if deleted:
