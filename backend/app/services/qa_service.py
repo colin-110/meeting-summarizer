@@ -1,11 +1,13 @@
 """Answer questions from meeting transcripts, and export notes.
 
 Questions are answered with retrieval, not by pasting whole transcripts: the
-transcript segments most relevant to the question are found with full-text
-search (BM25), a little surrounding context is added, and only that — plus
-the meeting's structured notes — goes to the model. That keeps every request
-inside the provider's per-minute token budget no matter how long the meeting
-is, and lets one question span all of a user's meetings.
+transcript lines most relevant to the question are found two ways, by keyword
+(Atlas Search, BM25) and by meaning (Voyage embeddings in Atlas Vector Search,
+through LangChain; see semantic.py), and the two rankings are merged with
+reciprocal rank fusion. A little surrounding context is added, and only that,
+plus the meetings' structured notes, goes to the model. That keeps every
+request inside the provider's per-minute token budget no matter how long the
+meeting is, and lets one question span all of a user's meetings.
 """
 
 import hashlib
@@ -16,6 +18,7 @@ from groq import APIConnectionError, Groq, InternalServerError, RateLimitError
 from backend.app.core import config
 from backend.app.database.meetings_repo import cached_answer, get_meeting, search_segments, store_answer
 from backend.app.models.meeting import Meeting
+from backend.app.services import semantic
 from backend.app.utils.errors import ProviderBusyError, clean_provider_message, retry_after_seconds
 from backend.app.utils.rate_limit import acquire_first_available, settle_budget
 from backend.app.utils.retry import call_with_retry
@@ -189,10 +192,45 @@ def _notes_block(tag: str, meeting: Meeting) -> str:
     return "\n".join(parts)
 
 
+_RRF_K = 60  # the usual reciprocal rank fusion constant
+
+
+def fuse(*rankings: list[tuple[tuple, dict]]) -> list[dict]:
+    """Reciprocal rank fusion: merge best-first lists of (key, hit). A hit
+    ranked well by both keyword and meaning beats one ranked well by either."""
+    scores: dict[tuple, float] = {}
+    hits: dict[tuple, dict] = {}
+    for ranking in rankings:
+        for rank, (k, hit) in enumerate(ranking, start=1):
+            scores[k] = scores.get(k, 0.0) + 1.0 / (_RRF_K + rank)
+            hits.setdefault(k, hit)
+    return [hits[k] for k in sorted(scores, key=lambda k: -scores[k])]
+
+
+def _retrieve(owner_id: str, question: str, meeting_id: str | None) -> list[dict]:
+    """Best-first hits, each {meeting_id, lines: (first, last), start}; lines
+    (-1, -1) means the meeting's notes matched rather than its transcript."""
+    by_keyword = [
+        (("line", h["meeting_id"], int(h["seg_index"])), h)
+        for h in search_segments(owner_id, keywords(question), limit=40, meeting_id=meeting_id)
+    ]
+    by_meaning = [
+        (("passage", h["meeting_id"], h["seg_start"]), h)
+        for h in semantic.search(owner_id, question, meeting_id=meeting_id)
+    ]
+    out = []
+    for h in fuse(by_keyword, by_meaning):
+        if "seg_index" in h:  # a keyword hit: the line and its neighbours
+            i = int(h["seg_index"])
+            out.append({"meeting_id": h["meeting_id"], "lines": (i - 1, i + 1), "start": float(h["start"])})
+        else:
+            out.append({"meeting_id": h["meeting_id"], "lines": (h["seg_start"], h["seg_end"]), "start": h["start"]})
+    return out
+
+
 def build_context(owner_id: str, question: str, meeting_id: str | None = None) -> tuple[str, list[dict]]:
     """Return (context text, sources). Sources: [{tag, meeting_id, title, start}]."""
     budget = config.QA_CONTEXT_CHARS
-    hits = search_segments(owner_id, keywords(question), limit=40, meeting_id=meeting_id)
 
     tags: dict[str, str] = {}
     meetings: dict[str, Meeting] = {}
@@ -222,13 +260,15 @@ def build_context(owner_id: str, question: str, meeting_id: str | None = None) -
             return "\n".join(blocks + lines), sources
 
     seen: set[tuple[str, int]] = set()
-    for hit in hits:
+    for hit in _retrieve(owner_id, question, meeting_id):
         tag = tag_for(hit["meeting_id"])
         if tag is None:
             continue
         segs = meetings[hit["meeting_id"]].segments
-        i = int(hit["seg_index"])
-        window = [j for j in (i - 1, i, i + 1) if 0 <= j < len(segs) and (hit["meeting_id"], j) not in seen]
+        first, last = hit["lines"]
+        window = [j for j in range(max(first, 0), last + 1) if j < len(segs) and (hit["meeting_id"], j) not in seen]
+        if first >= 0 and not window:
+            continue  # all of these lines are already in the context
         lines = [f"[{tag} {fmt_time(segs[j]['start'])}] {segs[j]['text']}" for j in window]
         cost = sum(len(line) + 1 for line in lines)
         if used + cost > budget:
@@ -236,14 +276,14 @@ def build_context(owner_id: str, question: str, meeting_id: str | None = None) -
         used += cost
         seen.update((hit["meeting_id"], j) for j in window)
         blocks.extend(lines)
-        sources.append(
-            {
-                "tag": tag,
-                "meeting_id": hit["meeting_id"],
-                "title": meetings[hit["meeting_id"]].title,
-                "start": float(hit["start"]),
-            }
-        )
+        source = {
+            "tag": tag,
+            "meeting_id": hit["meeting_id"],
+            "title": meetings[hit["meeting_id"]].title,
+            "start": float(hit["start"]),
+        }
+        if source not in sources:  # e.g. a meeting's notes and its first passage both start at 0:00
+            sources.append(source)
     return "\n".join(blocks), sources
 
 

@@ -1,5 +1,5 @@
 from backend.app.database import mongo
-from backend.app.database.init_db import SEARCH_INDEXES, init_db
+from backend.app.database.init_db import _all_search_indexes, _covers, init_db
 from backend.app.database.meetings_repo import (
     create_meeting,
     find_leader_by_hash,
@@ -135,12 +135,27 @@ def test_documents_missing_newer_fields_still_load():
     assert preserved.usage == {}
 
 
-def test_init_db_is_safe_to_run_again():
+def test_init_db_is_safe_to_run_again(caplog):
     init_db()
-    init_db()
-    for collection, model in SEARCH_INDEXES.items():
+    with caplog.at_level("INFO", logger="backend.app.database.init_db"):
+        init_db()
+    assert not [r for r in caplog.records if "search index" in r.getMessage()]  # nothing created or updated
+    for collection, model in _all_search_indexes().items():
         names = [i["name"] for i in mongo.db()[collection].list_search_indexes()]
         assert names.count(model.document["name"]) == 1
+
+
+def test_index_definitions_compare_against_what_atlas_stores():
+    wanted = {"fields": [{"type": "vector", "numDimensions": 512}], "mappings": {"dynamic": False}}
+    stored = {
+        "fields": [{"type": "vector", "numDimensions": 512, "quantization": "none"}],
+        "mappings": {"dynamic": False, "fields": {}},
+        "analyzer": "lucene.standard",
+    }
+    assert _covers(stored, wanted)  # Atlas adds its defaults: still the same index
+    assert not _covers({**stored, "fields": [{"type": "vector", "numDimensions": 256}]}, wanted)
+    assert not _covers({**stored, "fields": []}, wanted)
+    assert not _covers(None, wanted)
 
 
 def _summarized(owner, title, lines):

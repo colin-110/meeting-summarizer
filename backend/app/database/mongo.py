@@ -45,6 +45,11 @@ def recording_chunks():
     return db()["recording_chunks"]
 
 
+def passages():
+    """Transcript passages with their embeddings, for Q&A retrieval by meaning."""
+    return db()["passages"]
+
+
 def ping() -> bool:
     try:
         client().admin.command("ping")

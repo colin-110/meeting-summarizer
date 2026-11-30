@@ -113,4 +113,27 @@ REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 # Every Redis key starts with this, so several apps (or test runs) can share one Redis.
 REDIS_PREFIX = os.environ.get("REDIS_PREFIX", "ms")
 
+# --- Q&A retrieval by meaning (optional) ---
+# Voyage AI embeddings in Atlas Vector Search, retrieved through LangChain and
+# combined with keyword search when answering questions. Without a key,
+# retrieval is keyword-only. Keys made in Atlas (AI Model APIs) use
+# ai.mongodb.com; keys made on voyageai.com use https://api.voyageai.com/v1.
+VOYAGE_API_KEY = os.environ.get("VOYAGE_API_KEY", "")
+VOYAGE_BASE_URL = os.environ.get("VOYAGE_BASE_URL", "https://ai.mongodb.com/v1").rstrip("/")
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "voyage-4-lite")
+# 256, 512, 1024 or 2048. Changing it (or the model) re-indexes every meeting.
+EMBEDDING_DIMENSIONS = int(os.environ.get("EMBEDDING_DIMENSIONS", "512"))
+# The provider's limits, shared by every process. The defaults are Voyage's
+# free trial without a payment method: 3 requests and 10K tokens a minute.
+EMBEDDING_REQUESTS_PER_MINUTE = int(os.environ.get("EMBEDDING_REQUESTS_PER_MINUTE", "3"))
+EMBEDDING_TOKENS_PER_MINUTE = int(os.environ.get("EMBEDDING_TOKENS_PER_MINUTE", "10000"))
+# Which passages count as matches. Voyage scores (0-1, from cosine) sit close
+# together: measured, right passages scored as low as 0.58 and unrelated ones
+# as high as 0.65, so no fixed cut-off works. What separates them is the gap
+# to the question's best match: keep passages within SEMANTIC_MARGIN of it,
+# above a floor of SEMANTIC_MIN_SCORE, at most SEMANTIC_MAX_PASSAGES.
+SEMANTIC_MIN_SCORE = float(os.environ.get("SEMANTIC_MIN_SCORE", "0.55"))
+SEMANTIC_MARGIN = float(os.environ.get("SEMANTIC_MARGIN", "0.05"))
+SEMANTIC_MAX_PASSAGES = int(os.environ.get("SEMANTIC_MAX_PASSAGES", "4"))
+
 AUDIO_DIR = DATA_DIR / "audio"

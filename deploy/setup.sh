@@ -5,7 +5,8 @@
 #   e.g. sudo bash setup.sh 3-7-91-183.sslip.io https://meeting-summarizer-recorder.vercel.app
 #
 # Secrets live in /etc/meeting-summarizer/secrets.env, which this script never
-# touches:  GROQ_API_KEY=...  and  MONGODB_URI=mongodb+srv://... (MongoDB Atlas)
+# touches:  GROQ_API_KEY=...  and  MONGODB_URI=mongodb+srv://... (MongoDB Atlas),
+# and optionally VOYAGE_API_KEY=... for Q&A retrieval by meaning.
 set -euo pipefail
 
 DOMAIN="$1"
