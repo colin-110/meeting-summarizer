@@ -3,24 +3,24 @@
 [![Tests](https://github.com/colin-110/meeting-summarizer/actions/workflows/tests.yml/badge.svg)](https://github.com/colin-110/meeting-summarizer/actions/workflows/tests.yml)
 [![Smoke test (production)](https://github.com/colin-110/meeting-summarizer/actions/workflows/smoke.yml/badge.svg)](https://github.com/colin-110/meeting-summarizer/actions/workflows/smoke.yml)
 
-Upload or record a meeting and get a timestamped transcript, a summary, decisions, action items and open questions — then search across all your meetings or ask questions about one.
+Upload or record a meeting and get a timestamped transcript, a summary, decisions, action items and open questions. Then search across all your meetings or ask questions about one.
 
 **Live app: https://meeting-summarizer-recorder.vercel.app**
 
-AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in MongoDB Atlas, with questions answered from passages found by keyword (Atlas Search) and by meaning (Voyage AI embeddings in Atlas Vector Search, through LangChain); the job queue, rate limits and caches are in Redis. The frontend is on Vercel; the API and workers run on a USD 5/month AWS Lightsail server, defined in CloudFormation. Tested at four levels — unit, real-browser, production smoke and load — on every push and daily against the live site.
+AI runs on Groq's free tier (Whisper + gpt-oss). Meetings and search live in MongoDB Atlas, with questions answered from passages found by keyword (Atlas Search) and by meaning (Voyage AI embeddings in Atlas Vector Search, through LangChain); the job queue, rate limits and caches are in Redis. The frontend is on Vercel; the API and workers run on a USD 5/month AWS Lightsail server, defined in CloudFormation. Tested at four levels (unit, real-browser, production smoke and load) on every push and daily against the live site.
 
 ## Features
 
-- **Live recording** — transcribed and summarized while you talk; notes are ready seconds after you stop
-- **Upload** — MP3, WAV, M4A, MP4, WebM, OGG, FLAC up to 200 MB
+- **Live recording**: transcribed and summarized while you talk; notes are ready seconds after you stop
+- **Upload**: MP3, WAV, M4A, MP4, WebM, OGG, FLAC up to 200 MB
 - **Timestamped transcript** and structured notes: summary, decisions, action items (owner + deadline), open questions
-- **Long meetings** — summarized section by section, with timestamped chapters
-- **Ask this meeting, or all of them** — answers from the relevant transcript passages, found by keyword and by meaning ("costs" finds where people said "budget"), with clickable sources
+- **Long meetings**: summarized section by section, with timestamped chapters
+- **Ask this meeting, or all of them**: answers from the relevant transcript passages, found by keyword and by meaning ("costs" finds where people said "budget"), with clickable sources
 - **Full-text search** across every meeting, with highlighted snippets
 - **Export** to Markdown, copy summary, delete a meeting
-- **Private by default** — each browser gets a random token; meetings are only visible to the token that created them (only its hash is stored)
-- **Live progress** — preparing audio → transcribing → summarizing
-- **Usage per meeting** — audio skipped, AI tokens spent, sections done live
+- **Private by default**: each browser gets a random token; meetings are only visible to the token that created them (only its hash is stored)
+- **Live progress**: preparing audio → transcribing → summarizing
+- **Usage per meeting**: audio skipped, AI tokens spent, sections done live
 
 ## How it works
 
@@ -42,7 +42,7 @@ Web and worker processes keep no state of their own, so either can run as many c
 ## Engineering decisions
 
 **Scaling**
-- **Job queue in Redis, built the way BullMQ and Sidekiq are.** Sorted sets hold ready jobs (scored by when they may run) and running ones (scored by lease expiry); claiming is one Lua script, so it's atomic across any number of processes and machines. A heartbeat renews the lease; if a worker dies, the lease expires and the next claim hands the job to someone else — the visibility-timeout pattern SQS uses — or gives up after `MAX_JOB_ATTEMPTS`. Tested with four real OS processes racing: every job runs exactly once.
+- **Job queue in Redis, built the way BullMQ and Sidekiq are.** Sorted sets hold ready jobs (scored by when they may run) and running ones (scored by lease expiry); claiming is one Lua script, so it's atomic across any number of processes and machines. A heartbeat renews the lease; if a worker dies, the lease expires and the next claim hands the job to someone else (the visibility-timeout pattern SQS uses), or gives up after `MAX_JOB_ATTEMPTS`. Tested with four real OS processes racing: every job runs exactly once.
 - **MongoDB is the record, Redis is the scheduler.** Setting a meeting QUEUED enqueues it; COMPLETED or FAILED removes it, so the two can't drift. If Redis ever loses its data, workers rebuild the queue from MongoDB on start (tested). Idle workers block on Redis, so a new job is picked up within milliseconds wherever it was queued.
 - **Web and workers scale separately.** Run the API with `RUN_WORKERS=false` and start any number of `python -m backend.app.worker` processes, on any machine that can reach MongoDB and Redis. Rate limits, provider budgets and locks are Lua scripts in Redis, so they hold across every process.
 - **Fair scheduling.** A finished live recording is picked first (someone is waiting on it), then the user with the fewest jobs running, then the oldest. One user's batch of uploads can't take every worker, and each user can have at most `MAX_QUEUED_PER_OWNER` meetings waiting.
@@ -54,9 +54,9 @@ Web and worker processes keep no state of their own, so either can run as many c
 **Pipeline**
 - **Checkpoints.** Each stage saves its output; a retry never re-transcribes audio or re-summarizes a finished section.
 - **Live transcription and live summaries.** The browser uploads a self-contained piece every 45 s; each is transcribed on arrival. Sections of a long recording that can no longer change are summarized while the meeting is still going (under a cross-process lock, with a short wait for AI capacity). Stopping leaves only the last section and the merge. Measured on a tight token budget: notes 14.8 s after Stop instead of 65.7 s.
-- **Skip silence before transcription.** Pauses longer than 2 s are shortened to 0.6 s before audio is sent; Groq meters Whisper by audio length, and silence is where Whisper hallucinates. A timeline of every cut maps transcript timestamps back to the original recording, and the trimmed file's length is checked against it — any mismatch falls back to the untrimmed audio. Measured on a 91 s recording with long pauses: 61 s sent (33% less), and every line start within about 1 s of the truth (without skipping, the worst was off by 6.4 s).
+- **Skip silence before transcription.** Pauses longer than 2 s are shortened to 0.6 s before audio is sent; Groq meters Whisper by audio length, and silence is where Whisper hallucinates. A timeline of every cut maps transcript timestamps back to the original recording, and the trimmed file's length is checked against it, and any mismatch falls back to the untrimmed audio. Measured on a 91 s recording with long pauses: 61 s sent (33% less), and every line start within about 1 s of the truth (without skipping, the worst was off by 6.4 s).
 - **One decode pass.** 16 kHz mono shrinks audio ~10x, and pauses are detected in the same ffmpeg pass. Chunk boundaries snap to pauses so words aren't split. ffmpeg is the pinned static build from `imageio-ffmpeg`, so behaviour is the same on every machine (Ubuntu's ffmpeg 8.0.1 silently ignores the `aselect` filter).
-- **Long meetings within the token budget.** Transcripts are split into sections at segment boundaries, summarized individually, then merged — hierarchically if needed. Section titles become chapters.
+- **Long meetings within the token budget.** Transcripts are split into sections at segment boundaries, summarized individually, then merged, in stages if needed. Section titles become chapters.
 - **Search and Q&A retrieval with Atlas Search.** Lucene/BM25 over meetings (with highlighted snippets and match-as-you-type) and over individual transcript lines, filtered to the caller's meetings inside the index. Questions retrieve the best lines, add their neighbours, and send only those plus the meeting notes, so requests stay bounded however long the meetings are.
 - **Q&A retrieval by meaning, with LangChain.** Each finished meeting is split into passages of about 80 words, plus one passage of its notes, embedded with Voyage AI (`voyage-4-lite`, 512 dimensions) and stored in MongoDB with an Atlas Vector Search index, so there's no separate vector database. A question is embedded the same way, and LangChain's `MongoDBAtlasVectorSearch` retriever returns the closest passages, filtered to the asker's meetings inside the index. Keyword and meaning rankings are merged with reciprocal rank fusion, so "what did we say about costs?" also finds the part where everyone said "budget" (tested with real embeddings: no keyword hits, and the budget passage found by meaning), and a line both agree on ranks first.
 - **A relative cut-off, because a fixed one doesn't work.** Measured with real Voyage embeddings on 10 questions: correct passages scored as low as 0.58, while a question with no answer at all ("what is the capital of France?") scored 0.65 against some passage, so no fixed threshold separates them. What does is the gap to the question's own best match: correct passages were within about 0.03 of it, wrong ones mostly more than 0.05 below. So a question keeps the passages within 0.05 of its best match (above a floor of 0.55, at most four), and the model is told to say when the excerpts don't contain the answer.
@@ -65,7 +65,7 @@ Web and worker processes keep no state of their own, so either can run as many c
 - **Usage metering.** Every job records the audio it sent and the tokens it spent, per model, and the UI shows it.
 - **Hallucination filter.** Whisper invents phrases over silence; segments with high no-speech probability and low confidence are dropped.
 
-**Why MongoDB + Redis (and still no Kafka or Celery):** the first version kept everything in one SQLite file — queue, locks, limits, caches, full-text search — which was simple and fast but tied the app to one machine. Moving the record and search to MongoDB Atlas and the fast-changing shared state to Redis removes that limit without adding a broker: Redis already does everything Celery would, and Kafka solves a throughput problem this app doesn't have. Each store does what it's best at: documents and search in MongoDB, atomic counters, queues and expiring keys in Redis. Retrieval by meaning lives in the same MongoDB (Atlas Vector Search), so there's no separate vector database to run or keep in sync.
+**Why MongoDB + Redis (and still no Kafka or Celery):** the first version kept everything in one SQLite file (queue, locks, limits, caches, full-text search), which was simple and fast but tied the app to one machine. Moving the record and search to MongoDB Atlas and the fast-changing shared state to Redis removes that limit without adding a broker: Redis already does everything Celery would, and Kafka solves a throughput problem this app doesn't have. Each store does what it's best at: documents and search in MongoDB, atomic counters, queues and expiring keys in Redis. Retrieval by meaning lives in the same MongoDB (Atlas Vector Search), so there's no separate vector database to run or keep in sync.
 
 **Privacy and cost:** meetings are private to a browser token (only its hash is stored); audio is deleted after processing; meetings and cached answers auto-delete after 30 days. `X-Forwarded-For` is ignored unless `TRUST_PROXY_HEADERS=true`, so clients can't dodge the per-IP limits.
 
